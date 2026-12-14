@@ -2,6 +2,7 @@ package multiplex_test
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 )
 
@@ -61,6 +63,13 @@ func xudpRequest(id uint16, globalID [8]byte, payload string) buf.MultiBuffer {
 	return buf.MultiBuffer{frame, buf.FromBytes([]byte(payload))}
 }
 
+// newGlobalID returns a global ID no earlier run used: flows outlive a test
+// in the process-wide map.
+func newGlobalID() (id [8]byte) {
+	common.Must2(rand.Read(id[:]))
+	return id
+}
+
 func receiveDispatch(t *testing.T, dispatched chan string) string {
 	t.Helper()
 	select {
@@ -71,10 +80,19 @@ func receiveDispatch(t *testing.T, dispatched chan string) string {
 	}
 }
 
+// vlessUser is a user as a VLESS inbound's validator holds it. Each inbound
+// holds a user object of its own.
+func vlessUser(email, id string) *protocol.MemoryUser {
+	account, err := (&vless.Account{Id: id}).AsAccount()
+	common.Must(err)
+	return &protocol.MemoryUser{Email: email, Account: account}
+}
+
 func TestXUDPFlowBelongsToItsUser(t *testing.T) {
-	alice := &protocol.MemoryUser{Email: "alice"}
-	bob := &protocol.MemoryUser{Email: "bob"}
-	globalID := [8]byte{0x5a, 1, 2, 3, 4, 5, 6, 7}
+	const aliceID = "11111111-1111-1111-1111-111111111111"
+	alice := vlessUser("alice", aliceID)
+	bob := vlessUser("bob", "22222222-2222-2222-2222-222222222222")
+	globalID := newGlobalID()
 	dispatched := make(chan string, 4)
 
 	common.Must(xudpServer(t, alice, dispatched).Writer.WriteMultiBuffer(xudpRequest(1, globalID, "a")))
@@ -88,8 +106,9 @@ func TestXUDPFlowBelongsToItsUser(t *testing.T) {
 		t.Fatalf("bob's request dispatched for %q, want a flow of bob's own", email)
 	}
 
-	// The same user with the same global ID rebinds its flow.
-	common.Must(xudpServer(t, alice, dispatched).Writer.WriteMultiBuffer(xudpRequest(1, globalID, "c")))
+	// The same user reconnecting through another inbound (e.g. via a CDN
+	// after the direct connection broke) rebinds its flow.
+	common.Must(xudpServer(t, vlessUser("alice", aliceID), dispatched).Writer.WriteMultiBuffer(xudpRequest(1, globalID, "c")))
 	select {
 	case email := <-dispatched:
 		t.Fatalf("alice's reconnection dispatched a new flow for %q, want a rebind", email)
@@ -98,7 +117,7 @@ func TestXUDPFlowBelongsToItsUser(t *testing.T) {
 }
 
 func TestXUDPFlowWithoutUserBelongsToItsConnection(t *testing.T) {
-	globalID := [8]byte{0x5b, 1, 2, 3, 4, 5, 6, 7}
+	globalID := newGlobalID()
 	dispatched := make(chan string, 4)
 
 	first := xudpServer(t, nil, dispatched)

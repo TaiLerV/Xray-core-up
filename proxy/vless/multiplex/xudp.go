@@ -13,21 +13,34 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/uuid"
+	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/proxy/vmess"
 )
 
-// xudpKey names a flow by its user and its global ID. A global ID comes from
-// the client, so it only rebinds a flow of the same user. Without a user, a
-// flow belongs to the connection that opened it.
+// xudpKey names a flow by its user's ID and its global ID. A global ID comes
+// from the client, so it only rebinds a flow of the same user, through any
+// inbound that user connects to. Without a user ID, a flow belongs to the
+// connection that opened it.
 type xudpKey struct {
-	user     *protocol.MemoryUser
+	user     uuid.UUID
 	carrier  *carrier
 	globalID [8]byte
 }
 
 func (w *ServerWorker) xudpKey(ctx context.Context, globalID [8]byte) xudpKey {
 	key := xudpKey{globalID: globalID}
+	var id *protocol.ID
 	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.User != nil {
-		key.user = inbound.User
+		switch account := inbound.User.Account.(type) {
+		case *vless.MemoryAccount:
+			id = account.ID
+		case *vmess.MemoryAccount:
+			id = account.ID
+		}
+	}
+	if id != nil {
+		key.user = id.UUID()
 	} else {
 		key.carrier = w.carrier
 	}
