@@ -19,12 +19,17 @@ import (
 func xudpServer(t *testing.T, user *protocol.MemoryUser, dispatched chan string) *buf.Link {
 	t.Helper()
 	serverLink, peerLink := newLinkPair()
-	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
-		Source: net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 9}), 40000),
-		User:   user,
-	})
+	inbound := &session.Inbound{User: user}
+	if user != nil {
+		inbound.Source = net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 9}), 40000)
+	}
+	ctx := session.ContextWithInbound(context.Background(), inbound)
 	worker := multiplex.NewServerWorker(ctx, func(ctx context.Context, _ net.Destination, link *buf.Link) error {
-		dispatched <- session.InboundFromContext(ctx).User.Email
+		email := "no user"
+		if user := session.InboundFromContext(ctx).User; user != nil {
+			email = user.Email
+		}
+		dispatched <- email
 		go func() {
 			for {
 				mb, err := link.Reader.ReadMultiBuffer()
@@ -44,12 +49,12 @@ func xudpServer(t *testing.T, user *protocol.MemoryUser, dispatched chan string)
 }
 
 // xudpRequest is the frame that opens an XUDP session with globalID.
-func xudpRequest(globalID [8]byte, payload string) buf.MultiBuffer {
+func xudpRequest(id uint16, globalID [8]byte, payload string) buf.MultiBuffer {
 	target := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 53}), 53)
 	frame := buf.New()
 	frame.UDP = &target
 	common.Must((multiplex.FrameMetadata{
-		SessionID: 1, SessionStatus: multiplex.SessionStatusNew, Target: target,
+		SessionID: id, SessionStatus: multiplex.SessionStatusNew, Target: target,
 		Option: multiplex.OptionData, GlobalID: globalID,
 	}).WriteTo(frame))
 	common.Must2(frame.Write(binary.BigEndian.AppendUint16(nil, uint16(len(payload)))))
@@ -72,22 +77,47 @@ func TestXUDPFlowBelongsToItsUser(t *testing.T) {
 	globalID := [8]byte{0x5a, 1, 2, 3, 4, 5, 6, 7}
 	dispatched := make(chan string, 4)
 
-	common.Must(xudpServer(t, alice, dispatched).Writer.WriteMultiBuffer(xudpRequest(globalID, "a")))
+	common.Must(xudpServer(t, alice, dispatched).Writer.WriteMultiBuffer(xudpRequest(1, globalID, "a")))
 	if email := receiveDispatch(t, dispatched); email != "alice" {
 		t.Fatalf("first flow dispatched for %q, want alice", email)
 	}
 
 	// Another user with the same global ID gets a flow of its own.
-	common.Must(xudpServer(t, bob, dispatched).Writer.WriteMultiBuffer(xudpRequest(globalID, "b")))
+	common.Must(xudpServer(t, bob, dispatched).Writer.WriteMultiBuffer(xudpRequest(1, globalID, "b")))
 	if email := receiveDispatch(t, dispatched); email != "bob" {
 		t.Fatalf("bob's request dispatched for %q, want a flow of bob's own", email)
 	}
 
 	// The same user with the same global ID rebinds its flow.
-	common.Must(xudpServer(t, alice, dispatched).Writer.WriteMultiBuffer(xudpRequest(globalID, "c")))
+	common.Must(xudpServer(t, alice, dispatched).Writer.WriteMultiBuffer(xudpRequest(1, globalID, "c")))
 	select {
 	case email := <-dispatched:
 		t.Fatalf("alice's reconnection dispatched a new flow for %q, want a rebind", email)
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+func TestXUDPFlowWithoutUserBelongsToItsConnection(t *testing.T) {
+	globalID := [8]byte{0x5b, 1, 2, 3, 4, 5, 6, 7}
+	dispatched := make(chan string, 4)
+
+	first := xudpServer(t, nil, dispatched)
+	common.Must(first.Writer.WriteMultiBuffer(xudpRequest(1, globalID, "a")))
+	if email := receiveDispatch(t, dispatched); email != "no user" {
+		t.Fatalf("first flow dispatched for %q", email)
+	}
+
+	// Another connection without a user gets a flow of its own.
+	common.Must(xudpServer(t, nil, dispatched).Writer.WriteMultiBuffer(xudpRequest(1, globalID, "b")))
+	if email := receiveDispatch(t, dispatched); email != "no user" {
+		t.Fatal("a request of another connection joined the flow by its global ID")
+	}
+
+	// A new session of the same connection rebinds the flow.
+	common.Must(first.Writer.WriteMultiBuffer(xudpRequest(2, globalID, "c")))
+	select {
+	case <-dispatched:
+		t.Fatal("a new session of the same connection dispatched a new flow, want a rebind")
 	case <-time.After(500 * time.Millisecond):
 	}
 }

@@ -16,16 +16,20 @@ import (
 )
 
 // xudpKey names a flow by its user and its global ID. A global ID comes from
-// the client, so it only rebinds a flow of the same user.
+// the client, so it only rebinds a flow of the same user. Without a user, a
+// flow belongs to the connection that opened it.
 type xudpKey struct {
 	user     *protocol.MemoryUser
+	carrier  *carrier
 	globalID [8]byte
 }
 
-func xudpKeyFromContext(ctx context.Context, globalID [8]byte) xudpKey {
+func (w *ServerWorker) xudpKey(ctx context.Context, globalID [8]byte) xudpKey {
 	key := xudpKey{globalID: globalID}
-	if inbound := session.InboundFromContext(ctx); inbound != nil {
+	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.User != nil {
 		key.user = inbound.User
+	} else {
+		key.carrier = w.carrier
 	}
 	return key
 }
@@ -50,7 +54,7 @@ type inboundFlow struct {
 }
 
 func newInboundFlow(ctx context.Context, id [8]byte) *inboundFlow {
-	x := &inboundFlow{limit: policy.BufferPolicyFromContext(ctx).PerConnection, GlobalID: id, key: xudpKeyFromContext(ctx, id)}
+	x := &inboundFlow{limit: policy.BufferPolicyFromContext(ctx).PerConnection, GlobalID: id}
 	x.requestWake.L, x.responseWake.L = &x.access, &x.access
 	return x
 }
@@ -276,13 +280,14 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		return err
 	}
 	ctx = session.ContextWithTimeoutOnly(ctx, true)
-	key := xudpKeyFromContext(ctx, meta.GlobalID)
+	key := w.xudpKey(ctx, meta.GlobalID)
 	XUDPManager.Lock()
 	for {
 		x := XUDPManager.Map[key]
 		fresh := x == nil
 		if fresh {
 			x = newInboundFlow(ctx, meta.GlobalID)
+			x.key = key
 		}
 		x.access.Lock()
 		if previous := x.binding; previous != nil {
