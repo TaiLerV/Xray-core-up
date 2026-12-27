@@ -43,7 +43,7 @@ func rawSite(t *testing.T, answers map[string]string) string {
 
 // An HTTP/2 visitor gets the frames that the reverse proxy sends on Go's own
 // server: a field that the site sends in its header and announces as a trailer
-// is in both places, and 1xx answers do not replace the final one.
+// is in both places. A 103 of the site stays here, as with nginx.
 func TestMasqueradeHeadersBesideTrailers(t *testing.T) {
 	const page = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\nX-Sum: early\r\n\r\n4\r\nbody\r\n0\r\nX-Sum: late\r\n\r\n"
 	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: rawSite(t, map[string]string{
@@ -71,11 +71,7 @@ func TestMasqueradeHeadersBesideTrailers(t *testing.T) {
 					ended = f.StreamEnded()
 				}
 			}
-			want := []string{"200 early", "body", " early late"}
-			if path == "hints" {
-				want = append([]string{"103"}, want...)
-			}
-			require.Equal(t, want, blocks)
+			require.Equal(t, []string{"200 early", "body", " early late"}, blocks)
 		})
 	}
 }
@@ -229,11 +225,13 @@ func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, server := stdnet.Pipe()
 				defer client.Close()
-				go serveHTTP2(context.Background(), server, tc.handler)
+				go serveHTTP2(context.Background(), server, tc.handler, func() time.Duration { return siteIdleTimeout })
 				peer := &http2ClientPeer{t: t, conn: client, fr: http2.NewFramer(client, client)}
 				peer.henc = hpack.NewEncoder(&peer.hbuf)
 				start := time.Now()
+				asked := make(chan struct{})
 				go func() { // a pipe has no buffer: write beside the read below
+					defer close(asked)
 					io.WriteString(client, http2.ClientPreface)
 					peer.fr.WriteSettings()
 					if tc.method == "CONNECT" {
@@ -253,6 +251,7 @@ func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
 					switch f := f.(type) {
 					case *http2.PingFrame:
 						if !f.IsAck() {
+							<-asked
 							require.NoError(t, peer.fr.WritePing(true, f.Data))
 						}
 					case *http2.DataFrame:

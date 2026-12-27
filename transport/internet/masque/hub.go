@@ -131,6 +131,11 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 	if err != nil {
 		return errors.New("failed to listen UDP on ", address, ":", port).Base(err)
 	}
+	return l.serveHTTP3(tlsConfig.GetTLSConfig(), quicConfig, quicParams)
+}
+
+// serveHTTP3 serves what comes to pktConn.
+func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config, quicParams *internet.QuicParams) error {
 	var resetKey *quic.StatelessResetKey
 	if !quicParams.DisableStatelessReset {
 		resetKey = &quic.StatelessResetKey{}
@@ -138,8 +143,8 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 	}
 	l.transport = &quic.Transport{Conn: l.pktConn, DisableGSO: quicParams.DisableGSO, StatelessResetKey: resetKey}
 
-	gotlsConfig := tlsConfig.GetTLSConfig()
 	gotlsConfig.NextProtos = []string{http3.NextProtoH3}
+	var err error
 	l.quicListener, err = l.transport.Listen(gotlsConfig, quicConfig)
 	if err != nil {
 		return err
@@ -155,7 +160,13 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 			case "force-brutal":
 				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
 			}
-			return context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
+			ctx = context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
+			if l.masquerade != nil {
+				idle := newVisitorIdle(func(bool) time.Duration { return l.idleTimeout() }, func() { conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), l.idleReason()) })
+				context.AfterFunc(conn.Context(), idle.stop)
+				ctx = context.WithValue(ctx, visitorIdleKey{}, idle)
+			}
+			return ctx
 		},
 	}
 	go func() {
@@ -200,13 +211,20 @@ func (l *Listener) acceptHTTP2(config *gotls.Config) {
 }
 
 func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
+	if l.masquerade != nil {
+		conn = newVisitorConn(conn)
+	}
 	tlsConn := tls.Server(conn, config).(*tls.Conn)
 	if !l.track(tlsConn, true) {
 		tlsConn.Close()
 		return
 	}
 	defer l.track(tlsConn, false)
-	ctx, cancel := context.WithTimeout(l.ctx, http2HandshakeTimeout)
+	timeout := http2HandshakeTimeout
+	if l.masquerade != nil {
+		timeout = firstRequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, timeout)
 	err := tlsConn.HandshakeContext(ctx)
 	cancel()
 	if err != nil {
@@ -216,14 +234,18 @@ func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 	}
 	if protocol := tlsConn.NegotiatedProtocol(); protocol != http2.NextProtoTLS {
 		if l.masquerade != nil {
-			serveHTTP1(l.ctx, tlsConn, l.masquerade)
+			serveHTTP1(l.ctx, tlsConn, l.masquerade, l.idleTimeout)
 			return
 		}
 		errors.LogDebug(ctx, "MASQUE: the client negotiated ", protocol, " instead of h2")
 		tlsConn.Close()
 		return
 	}
-	serveHTTP2(l.ctx, tlsConn, l)
+	var idleTimeout func() time.Duration
+	if l.masquerade != nil {
+		idleTimeout = l.idleTimeout
+	}
+	serveHTTP2(l.ctx, tlsConn, l, idleTimeout)
 }
 
 func (l *Listener) track(conn net.Conn, add bool) bool {
@@ -274,6 +296,12 @@ func (l *Listener) Close() error {
 }
 
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if idle, ok := r.Context().Value(visitorIdleKey{}).(*visitorIdle); ok {
+		defer idle.end()
+		if !idle.begin() {
+			panic(http.ErrAbortHandler)
+		}
+	}
 	match := l.path.match(r.URL)
 	if !match && l.masquerade == nil {
 		w.WriteHeader(http.StatusNotFound)
@@ -359,6 +387,9 @@ func (c *ServerConn) Accept() (*connectip.Conn, error) {
 		c.mu.Lock()
 		c.ipConn = ipConn
 		c.mu.Unlock()
+		if idle, ok := c.request.Context().Value(visitorIdleKey{}).(*visitorIdle); ok && err == nil {
+			idle.stop() // a user from now on
+		}
 	})
 	if err != nil {
 		return nil, err

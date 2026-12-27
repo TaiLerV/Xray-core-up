@@ -24,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/bbr"
+	"github.com/xtls/xray-core/transport/internet/stall"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
@@ -205,7 +206,7 @@ func (l *Listener) handleClient(conn *quic.Conn) {
 		ctx:         clientCtx,
 		validator:   l.validator,
 		config:      l.config,
-		masqHandler: l.masqHandler,
+		masqHandler: stall.LimitHTTP3(l.masqHandler),
 		quicParams:  l.quicParams,
 		addConn:     l.addConn,
 		conn:        conn,
@@ -411,7 +412,7 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 					pr.SetXForwarded()
 				}
 			},
-			Transport:  transport,
+			Transport:  siteTransport{transport},
 			BufferPool: newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")

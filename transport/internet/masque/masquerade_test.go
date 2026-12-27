@@ -1,6 +1,7 @@
 package masque
 
 import (
+	"bufio"
 	"context"
 	gotls "crypto/tls"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	xlog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -126,6 +128,18 @@ func listenMasquerade(t *testing.T, masquerade *Masquerade) string {
 
 func newMasqueradeListener(t *testing.T, masquerade *Masquerade) (internet.Listener, string) {
 	t.Helper()
+	return listenMasque(t, masquerade, func(_ context.Context, conn stat.Connection) {
+		go func() {
+			defer conn.Close()
+			if sconn := conn.(*ServerConn); !sconn.Masquerade() {
+				sconn.Reject(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {"Basic"}})
+			}
+		}()
+	})
+}
+
+func listenMasque(t *testing.T, masquerade *Masquerade, handler internet.ConnHandler) (internet.Listener, string) {
+	t.Helper()
 	certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	port := freePort(t)
 	l, err := Listen(context.Background(), net.LocalHostIP, net.Port(port), &internet.MemoryStreamConfig{
@@ -136,14 +150,7 @@ func newMasqueradeListener(t *testing.T, masquerade *Masquerade) (internet.Liste
 			Certificate:  []*tls.Certificate{tls.ParseCertificate(certificate)},
 			NextProtocol: []string{"h3", "h2"},
 		},
-	}, func(_ context.Context, conn stat.Connection) {
-		go func() {
-			defer conn.Close()
-			if sconn := conn.(*ServerConn); !sconn.Masquerade() {
-				sconn.Reject(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {"Basic"}})
-			}
-		}()
-	})
+	}, handler)
 	require.NoError(t, err)
 	t.Cleanup(func() { l.Close() })
 	return l, "127.0.0.1:" + strconv.Itoa(port)
@@ -671,7 +678,7 @@ func TestServeHTTP1DropsStalledVisitors(t *testing.T) {
 				done := make(chan struct{})
 				start := time.Now()
 				go func() {
-					serveHTTP1(context.Background(), server, tc.handler)
+					serveHTTP1(context.Background(), newVisitorConn(socketConn{server}), tc.handler, func() time.Duration { return siteIdleTimeout })
 					close(done)
 				}()
 				_, err := io.WriteString(client, tc.request)
@@ -699,7 +706,7 @@ func TestServeHTTP1KeepsSlowVisitors(t *testing.T) {
 	serve := func(handler http.HandlerFunc) (stdnet.Conn, *deadlineConn) {
 		client, server := stdnet.Pipe()
 		conn := &deadlineConn{Conn: server}
-		go serveHTTP1(context.Background(), conn, handler)
+		go serveHTTP1(context.Background(), newVisitorConn(socketConn{conn}), handler, func() time.Duration { return siteIdleTimeout })
 		return client, conn
 	}
 	t.Run("upload", func(t *testing.T) {
@@ -789,4 +796,102 @@ func TestPageWriterKeepsTheDateOfThePage(t *testing.T) {
 	io.WriteString(page, "page")
 	page.finish()
 	require.Equal(t, date, w.Header().Get("Date"))
+}
+
+// A site's WebSocket works over HTTP/1.1, in both directions.
+func TestMasqueradePassesWebSockets(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, err = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: "+r.Header.Get("Upgrade")+"\r\n\r\n")
+		assert.NoError(t, err)
+		_, err = io.CopyN(conn, rw, 4)
+		assert.NoError(t, err)
+	}))
+	defer site.Close()
+	conn, err := gotls.Dial("tcp", listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL}), clientTLS("http/1.1"))
+	require.NoError(t, err)
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: site.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(conn)
+	rsp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, rsp.StatusCode)
+	_, err = io.WriteString(conn, "ping")
+	require.NoError(t, err)
+	echo := make([]byte, 4)
+	_, err = io.ReadFull(br, echo)
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(echo))
+}
+
+// A site may close a connection just as the next request goes out on it. The
+// request is sent again on a new one, whatever the visitor speaks, unless it has
+// a body.
+func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
+	l, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { // answers once and hangs up on the second request
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(20 * time.Second))
+				r := bufio.NewReader(conn)
+				if _, err := http.ReadRequest(r); err != nil {
+					return
+				}
+				if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nServer: site\r\nContent-Length: 4\r\n\r\npage"); err != nil {
+					return
+				}
+				if request, err := http.ReadRequest(r); err == nil { // or it was the last one
+					io.Copy(io.Discard, request.Body)
+				}
+			}()
+		}
+	}()
+	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
+	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
+		t.Run(name, func(t *testing.T) {
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + l.Addr().String()})
+			for range 3 {
+				got := ask(t, addr, probe{method: http.MethodGet, path: "/"})
+				require.Equal(t, http.StatusOK, got.status)
+				require.Equal(t, "page", got.body)
+			}
+			// Go's client would send a GET again, and with an empty body.
+			got := ask(t, addr, probe{method: http.MethodGet, path: "/", body: "data"})
+			require.Equal(t, http.StatusBadGateway, got.status)
+		})
+	}
+}
+
+// A site that does not say how long its page is says so nowhere, and a visitor
+// over HTTP/3 must not be told that the page is empty.
+func TestMasqueradeMakesUpNoLength(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NewResponseController(w).Flush()
+		if r.URL.Path == "/" {
+			io.WriteString(w, "page")
+		}
+	}))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+	for _, p := range []probe{{method: http.MethodHead, path: "/"}, {method: http.MethodGet, path: "/"}, {method: http.MethodGet, path: "/empty"}} {
+		for range 20 { // ReverseProxy may write the header first, or not
+			got := askHTTP3(t, addr, p)
+			require.Equal(t, http.StatusOK, got.status)
+			require.Empty(t, got.length, "%s %s", p.method, p.path)
+		}
+	}
 }

@@ -5,23 +5,29 @@ import (
 	gotls "crypto/tls"
 	"io"
 	"log"
-	"maps"
 	"net/http"
 	"net/http/httputil"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
-	"golang.org/x/net/http/httpguts"
+	"github.com/xtls/xray-core/transport/internet/stall"
 )
 
 const (
-	http1IdleTimeout = 75 * time.Second
-	stallTimeout     = 60 * time.Second // between two reads of a body or writes of an answer, as nginx
-	http1WriteSize   = 32 << 10         // as httputil.ReverseProxy
+	// As nginx leaves its visitors.
+	firstRequestTimeout = 60 * time.Second // for the TLS handshake, then for the first request
+	siteIdleTimeout     = 75 * time.Second // after an answer
+	stallTimeout        = stall.Timeout    // between two reads of a body or writes of an answer
+
+	// As Caddy does, for a site that says it is one.
+	caddyPrefaceTimeout = 10 * time.Second // for the client preface of HTTP/2
+	caddyIdleTimeout    = 5 * time.Minute  // after it, or after an answer
 )
 
 // newMasquerade returns the web server that answers everyone but the users, or
@@ -44,11 +50,22 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
+	result := new(webSite)
+	if strings.EqualFold(config.Type, "string") {
+		for name, value := range config.StringHeaders {
+			if strings.EqualFold(name, "Server") {
+				result.learn(value)
+			}
+		}
+	}
 	connect := site
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
-		proxy.ModifyResponse = dropMalformedNames
+		proxy.ModifyResponse = func(rsp *http.Response) error {
+			result.learn(rsp.Header.Get("Server"))
+			return nil
+		}
 		siteError := proxy.ErrorHandler
 		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
@@ -69,7 +86,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			ErrorHandler:   proxy.ErrorHandler,
 		}
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	result.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !proxied && r.ProtoMajor >= 2 {
 			page := &pageWriter{ResponseWriter: w}
 			defer page.finish()
@@ -101,34 +118,219 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			r.Method = http.MethodGet
 		}
 		connect.ServeHTTP(w, r)
-	}), nil
+	})
+	result.Handler = stall.LimitHTTP3(result.Handler)
+	return result, nil
 }
 
-// dropMalformedNames leaves out the headers and trailers whose names Go's client
-// accepts with a space in them, as net/http's own server does. Over HTTP/2 and
-// HTTP/3 such a name makes the whole answer malformed.
-func dropMalformedNames(rsp *http.Response) error {
-	malformed := func(name string, _ []string) bool { return !httpguts.ValidHeaderFieldName(name) }
-	maps.DeleteFunc(rsp.Header, malformed)
-	maps.DeleteFunc(rsp.Trailer, malformed) // so far the announced names
-	if rsp.StatusCode != http.StatusSwitchingProtocols {
-		rsp.Body = &trailedBody{ReadCloser: rsp.Body, ended: func() { maps.DeleteFunc(rsp.Trailer, malformed) }}
+// webSite is a masquerade that remembers which server the site says it is.
+type webSite struct {
+	http.Handler
+	caddy atomic.Bool
+}
+
+func (s *webSite) learn(server string) { s.caddy.Store(strings.HasPrefix(server, "Caddy")) }
+
+// idleTimeout returns how long a connection stays open after an answer.
+func (l *Listener) idleTimeout() time.Duration {
+	if l.siteIsCaddy() {
+		return caddyIdleTimeout
 	}
-	return nil
+	return siteIdleTimeout
 }
 
-// trailedBody calls ended at the end of the body, when the trailers are there.
-type trailedBody struct {
-	io.ReadCloser
-	ended func()
-}
-
-func (b *trailedBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err == io.EOF {
-		b.ended()
+// idleReason returns what HTTP/3 clients are told when it has passed.
+func (l *Listener) idleReason() string {
+	if l.siteIsCaddy() {
+		return "idle timeout"
 	}
-	return n, err
+	return "keepalive timeout"
+}
+
+func (l *Listener) siteIsCaddy() bool {
+	site, ok := l.masquerade.(*webSite)
+	return ok && site.caddy.Load()
+}
+
+// visitorIdle closes a connection on which nothing was asked for the time of the
+// site. http3.Server has such a timer, but with one time for all.
+type visitorIdle struct {
+	timeout func(asked bool) time.Duration
+	leave   func()
+
+	mu      sync.Mutex
+	streams int
+	asked   bool      // something was asked before
+	since   time.Time // when the last stream ended, or the connection began
+	over    bool      // the connection is closed, or belongs to a user
+	left    bool      // leave was called
+	timer   *time.Timer
+}
+
+type visitorIdleKey struct{}
+
+func newVisitorIdle(timeout func(asked bool) time.Duration, leave func()) *visitorIdle {
+	v := &visitorIdle{timeout: timeout, leave: leave, since: time.Now()}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.timer = time.AfterFunc(v.next(), v.check)
+	return v
+}
+
+// next returns, with mu held, when to look again. The time can change while a
+// connection is idle: another visitor's answer tells what the site is. So it
+// looks again after the shortest of them.
+func (v *visitorIdle) next() time.Duration {
+	return min(v.timeout(v.asked)-time.Since(v.since), caddyPrefaceTimeout)
+}
+
+func (v *visitorIdle) check() {
+	v.mu.Lock()
+	if v.over || v.streams > 0 {
+		v.mu.Unlock()
+		return
+	}
+	if next := v.next(); next > 0 {
+		v.timer.Reset(next)
+		v.mu.Unlock()
+		return
+	}
+	v.over, v.left = true, true
+	v.mu.Unlock()
+	v.leave()
+}
+
+// begin notes a request and reports whether it may be answered: not on a
+// connection that is being closed.
+func (v *visitorIdle) begin() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.streams++
+	v.asked = true
+	v.timer.Stop()
+	return !v.left
+}
+
+func (v *visitorIdle) end() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.streams--; v.streams == 0 {
+		v.restart()
+	}
+}
+
+// restart begins the wait anew, with mu held.
+func (v *visitorIdle) restart() {
+	if !v.over {
+		v.since = time.Now()
+		v.timer.Reset(v.next())
+	}
+}
+
+// stop ends the watch: the connection is closed, or carries a tunnel. Whoever
+// has opened one is a user, also after it.
+func (v *visitorIdle) stop() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.over = true
+	v.timer.Stop()
+}
+
+// visitorConn lies under the TLS of a visitor and closes the connection if the
+// visitor takes nothing for stallTimeout. A slow one takes a little each time.
+type visitorConn struct {
+	net.Conn
+	// resumes is set if Conn says how much it took of a write that a deadline
+	// has cut. A mask may have sent a part and not say so: over it a write is
+	// never repeated and has stallTimeout in all.
+	resumes bool
+	user    atomic.Bool // no limit: a tunnel was opened
+
+	mu      sync.Mutex // for the write deadline of Conn
+	end     time.Time  // the deadline that was set from above
+	step    time.Time  // the one of the write at work
+	writing bool
+}
+
+func newVisitorConn(conn net.Conn) *visitorConn {
+	resumes := false
+	if socket, ok := conn.(syscall.Conn); ok {
+		// A PROXY header inside a mask leaves the method, which then fails.
+		_, err := socket.SyscallConn()
+		resumes = err == nil
+	}
+	return &visitorConn{Conn: conn, resumes: resumes}
+}
+
+// visitorConnOf returns the visitorConn that conn runs over, or nil.
+func visitorConnOf(conn net.Conn) *visitorConn {
+	for {
+		switch c := conn.(type) {
+		case *visitorConn:
+			return c
+		case interface{ NetConn() net.Conn }:
+			conn = c.NetConn()
+		default:
+			return nil
+		}
+	}
+}
+
+func (c *visitorConn) NetConn() net.Conn { return c.Conn }
+
+func (c *visitorConn) SetDeadline(t time.Time) error {
+	if err := c.Conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
+
+func (c *visitorConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.end = t
+	return c.apply()
+}
+
+// apply sets the earlier of the two deadlines, with mu held.
+func (c *visitorConn) apply() error {
+	if c.writing && (c.end.IsZero() || c.step.Before(c.end)) {
+		return c.Conn.SetWriteDeadline(c.step)
+	}
+	return c.Conn.SetWriteDeadline(c.end)
+}
+
+// limit sets the deadline of a write at work, if the visitor is no user.
+func (c *visitorConn) limit(writing bool, step time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writing, c.step = writing && !c.user.Load(), step
+	c.apply()
+}
+
+// open lifts the limit, also from a write at work: a tunnel was opened.
+func (c *visitorConn) open() {
+	c.user.Store(true)
+	c.limit(false, time.Time{})
+}
+
+// Write leaves the deadline that was set, and is bound by it as well: closing a
+// TLS connection sets one for its last alert.
+func (c *visitorConn) Write(p []byte) (int, error) {
+	if c.user.Load() {
+		return c.Conn.Write(p)
+	}
+	defer c.limit(false, time.Time{})
+	if !c.resumes {
+		c.limit(true, time.Now().Add(stallTimeout))
+		return c.Conn.Write(p)
+	}
+	end := func() time.Time {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.end
+	}
+	return stall.Write(p, end, func(t time.Time) { c.limit(true, t) }, c.Conn.Write)
 }
 
 // pageWriter gives the answers over HTTP/2 and HTTP/3 the headers net/http
@@ -224,67 +426,37 @@ func connectionState(conn net.Conn) *gotls.ConnectionState {
 }
 
 // serveHTTP1 serves one connection of a visitor and returns when it is closed.
-func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler) {
+func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler, idleTimeout func() time.Duration) {
 	state := connectionState(conn)
 	l := &oneConnListener{conn: &notifyConn{Conn: conn, closed: make(chan struct{})}}
-	server := &http.Server{
+	var server *http.Server
+	server = &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.TLS = state
 			if r.Body != http.NoBody {
-				body := &timedBody{ReadCloser: r.Body, conn: http.NewResponseController(w)}
-				body.extend() // also, once, for all the server itself reads of a body left unread
+				body := stall.NewBody(r.Body, http.NewResponseController(w))
+				body.Extend() // also, once, for all the server itself reads of a body left unread
 				r.Body = body
 			}
 			handler.ServeHTTP(w, r)
 		}),
-		ReadHeaderTimeout: http2HandshakeTimeout,
-		IdleTimeout:       http1IdleTimeout,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ErrorLog:          log.New(io.Discard, "", 0),
+		ReadHeaderTimeout: firstRequestTimeout,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateIdle { // the answer may have told what the site is
+				server.IdleTimeout = idleTimeout()
+			}
+		},
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		ErrorLog:    log.New(io.Discard, "", 0),
 	}
 	server.Serve(l)
 	<-l.conn.closed
-}
-
-// timedBody ends the connection of a visitor who stops in the middle of an
-// upload. After the body there is no deadline, not even if it is read past its
-// end: net/http keeps reading to learn that the visitor has left, and the
-// answer may take long.
-type timedBody struct {
-	io.ReadCloser
-	conn *http.ResponseController
-}
-
-func (b *timedBody) extend() { b.conn.SetReadDeadline(time.Now().Add(stallTimeout)) }
-
-func (b *timedBody) Read(p []byte) (int, error) {
-	b.extend()
-	n, err := b.ReadCloser.Read(p)
-	if err == io.EOF {
-		b.conn.SetReadDeadline(time.Time{})
-	}
-	return n, err
 }
 
 type notifyConn struct {
 	net.Conn
 	once   sync.Once
 	closed chan struct{}
-}
-
-// Write gives every piece its own time, so that only a visitor who takes nothing
-// runs out of it. No deadline stays behind: crypto/tls also writes on its own,
-// and once such a write fails the connection sends nothing more.
-func (c *notifyConn) Write(p []byte) (written int, err error) {
-	defer c.SetWriteDeadline(time.Time{})
-	for {
-		c.SetWriteDeadline(time.Now().Add(stallTimeout))
-		n, err := c.Conn.Write(p[written:min(written+http1WriteSize, len(p))])
-		written += n
-		if err != nil || written == len(p) {
-			return written, err
-		}
-	}
 }
 
 func (c *notifyConn) Close() error {

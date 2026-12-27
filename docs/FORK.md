@@ -1148,6 +1148,24 @@ guard it.
   upstream Xray; the reset is the one quic-go sends for any aborted handler
   (`TestMasqueradeProxyPassesOnABrokenAnswer`,
   `transport/internet/hysteria/masquerade_test.go`).
+- The masquerade of Hysteria lets go of a visitor who stops. Who sends nothing
+  more of an upload for 60 s, or takes nothing more of an answer, loses the
+  stream, and the request to the site behind a `proxy` ends with it. nginx and
+  Caddy have the same time; upstream and Hysteria 2.14 have none, so whoever
+  kept the connection alive with PINGs could hold streams and requests for
+  ever, and told the server from nginx that way. One who is only slow is
+  served, and the tunnels of users have no limit; a user who asks for the web
+  site has it too, which no Hysteria client does. A `string` with a status 1xx,
+  which Hysteria refuses in its config, no longer sends that ahead of its 200.
+  The reset says H3_INTERNAL_ERROR where nginx says H3_GENERAL_PROTOCOL_ERROR,
+  unless no answer has begun. Headers with a body under 4096 bytes have 60 s in
+  all. Request headers that are never finished hold their stream while PINGs
+  come, as in Caddy 2.11.9; nginx resets it after 60 s. An idle connection that
+  the visitor keeps alive stays open, where nginx closes it after 75 s. When
+  the site does not say how long its page is, the answer to a HEAD no longer
+  says 0. The code is shared with the MASQUE inbound
+  (`transport/internet/stall`). Covered by `masquerade_stall_test.go` in
+  `transport/internet/hysteria`.
 - The MASQUE inbound can answer strangers as a web site: `masqueSettings.masquerade`
   takes the fields of Hysteria's `masquerade` (`type` is `proxy`, `file`,
   `string` or `404`). Without it, as in upstream, a stranger gets empty 404,
@@ -1202,8 +1220,29 @@ guard it.
     datagram, so during a download 43% of the client's packets had 60 to 199
     bytes (acknowledgements of the inner TCP), against less than 1% for a page
     of 3 MB from nginx or Caddy over HTTP/3. An idle tunnel of upstream Xray
-    exchanges a keep-alive every 10 s. No classifier and no real network was
-    tested.
+    exchanges a keep-alive every 10 s.
+  - Classifiers, on 2026-12-26: Chromium 156 loaded 12 synthetic sites on 120
+    emulated paths (10 to 80 ms RTT, 30 to 300 Mbit/s, up to 0.3% loss), each
+    time over a new connection, straight from nginx, Caddy and this listener's
+    masquerade and through tunnels of Mihomo and PrizrakCore builds with
+    user and password added. nDPI 6.0 took all 600 tunnels for plain QUIC or TLS web
+    traffic, with no risk noted. A random forest that saw only sizes, directions
+    and times, tested on sites it was not trained on, told every tunnel from
+    every page load, from 100 packets after the handshake as well: the packets
+    inside have few sizes (over HTTP/3 69% of the server's packets had 1322
+    bytes and 62% of the client's 79), which is MASQUE's own and the masquerade
+    cannot hide. Whether a tunnel's server has a masquerade it could not tell
+    (AUC 0.51). It also told pages of this listener from those of nginx and
+    Caddy, whose QUIC packets start at 1200 bytes instead of 1350.
+  - Real network, on 2026-12-27: one server, one home connection, 29 ms RTT.
+    The masquerade answered, tunnels of Mihomo and PrizrakCore worked over
+    HTTP/3 and HTTP/2, and one of each lived through 200 s of silence. With the
+    clients' default `mtu` of 1280 the first request over HTTP/3 took 3.4 to
+    3.6 s in 4 of 6 tunnels: their QUIC packets start too small for a full
+    packet inside. `mtu: 1200` in the client avoids it (0.4 s). A tunnel over
+    HTTP/3 was slower than over HTTP/2 (28 to 35 against 75 Mbit/s down), as on
+    an emulated path without loss; the cause is not known. No network with a
+    censor was tested.
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
@@ -1212,6 +1251,14 @@ guard it.
     A header or trailer of the site with a space in its name, which Go's client
     accepts, is left out: over HTTP/2 and HTTP/3 it would cost the visitor the
     answer. Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
+  - Preliminary answers of the site (103, over HTTP/2 and HTTP/3 also 100) are
+    not passed on, as by nginx, where `early_hints` can turn on a 103. Caddy
+    passes them. Go's HTTP/2 client would write them
+    to the visitor from the loop that reads the site's connection, so that one
+    visitor who does not take his holds up all others. When the site hangs up on
+    a request without a body, Go's client may send it again: a GET, but no POST
+    that has gone out. An HTTP/3 visitor always got a 502, since HTTP/3 does not
+    say beforehand that there is no body. Both hold for the masquerade of Hysteria too.
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
     nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose
@@ -1220,9 +1267,36 @@ guard it.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
     takes no data for 60 s, is disconnected, as by nginx. An upload that the
     site leaves unread has 60 s in all, after which the connection closes.
-  - A visitor over HTTP/2 who grants no credit for 60 s while an answer waits
-    loses the stream (RST_STREAM, PROTOCOL_ERROR), as with nginx. A tunnel has
-    no such limit.
+  - With a masquerade an idle visitor is left as a web server leaves one. The
+    TLS handshake and the first request have 60 s each (over HTTP/3 the first
+    request 75 s; quic-go gives the handshake 10 s at most), and after an answer
+    the connection closes in 75 s, as with nginx. If the site's last `Server`
+    header (or the one configured for a `string`) says Caddy, its times apply:
+    10 s for the HTTP/2 preface, then 5 minutes, also after an answer and over
+    HTTP/3. Until the site has answered once after a start, it is taken for
+    nginx; connections that are open then change over within 10 s, those over
+    HTTP/1.1 with their next answer. HTTP/2
+    connections end with a GOAWAY (a missing or wrong preface: only as nginx;
+    Caddy also sends its WINDOW_UPDATE only after the preface), HTTP/3 with the
+    reason that either gives. HTTP/3 visitors who also send no PINGs meet the
+    QUIC idle timeout first, 30 s by default, and are dropped without a word: so
+    are Caddy's, and nginx's after 75 s. HTTP/2 SETTINGS go out before the
+    client speaks and connection errors are named in a GOAWAY. PINGs are for
+    users only: without a masquerade the HTTP/2 server still sends everyone a
+    PING in silence and keeps whoever answers for ever, which neither nginx nor
+    Caddy does. A connection that has carried a tunnel is kept alive as before.
+    Covered by `masquerade_idle_test.go` and `masquerade_http3_test.go`.
+  - A visitor who sends nothing of an upload for 60 s, or takes nothing of an
+    answer for 60 s, loses the stream over HTTP/2 and HTTP/3 and the connection
+    over HTTP/1.1; one who is only slow does not, unless the headers of an
+    HTTP/3 answer, with a body under 4096 bytes, take that long, or one TLS
+    record under a TCP mask of `finalmask`, which cannot say how much was taken.
+    HTTP/3 answers that fit into what quic-go buffers, and trailers that do not
+    fit, end without a reset. Over HTTP/2 the reset says PROTOCOL_ERROR and over
+    HTTP/3 H3_GENERAL_PROTOCOL_ERROR, as with nginx, except for an HTTP/3 answer
+    already begun, which ends with H3_INTERNAL_ERROR. Caddy v2.11.9 has the same
+    60 s but answers a stopped HTTP/3 upload with 504. Whoever takes nothing
+    from the TCP connection for 60 to 65 s loses it. A tunnel has no such limits.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in
     `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in
