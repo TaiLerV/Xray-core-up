@@ -264,3 +264,89 @@ all three and the gap 421, 411 and 469 us. No classifier was tested.
 
 - WSL2 on a desktop CPU: the relative change, not server capacity.
 - One download at a time; many busy streams at once were not measured.
+
+## Uploads in blocks
+
+The server read an upload from its QUIC stream 8 KiB at a time. Every read takes
+the lock of the stream and may announce new credit. `serverStreamReader` waits
+for the first byte without a buffer and then takes what is there, up to 32 KiB,
+in one read. The official server copies with blocks of the same size. Blocks of
+64 KiB were no faster beyond noise and hold more memory at a slow target.
+
+The tests in `server_block_reads_test.go` guard it.
+
+### Conditions
+
+2026-12-27, Go 1.27.5, linux/amd64, `CGO_ENABLED=0`, AMD Ryzen 7 5700X, 16
+threads, WSL2, the official Hysteria 2.14 client, one upload. Before is
+c77a67d6, which already joins the writes of downloads. Medians of five rounds,
+with the lowest and highest value for the CPU time of the server. The harness is
+not in the repository.
+
+| | before | 32 KiB | 64 KiB | Hysteria |
+| --- | --- | --- | --- | --- |
+| no limit, 2.5 s: Mbit/s | 3265 | 3543 | 3580 | 3532 |
+| the same: server CPU, ms | 5624 (4742-6055) | 5389 (5297-5440) | 5248 (5095-5345) | 5248 (4740-5578) |
+| 300 Mbit/s, 25 ms each way, 6 s: Mbit/s | 263.9 | 263.7 | 263.8 | 263.8 |
+| the same: server CPU, ms | 3561 (3422-3684) | 3412 (3313-3578) | 3417 (3266-3495) | 3413 (3195-3434) |
+| the same: peak RSS, MB | 41 | 40 | 41 | 26 |
+
+The versions ran in turn without a limit, and side by side with one.
+
+### Memory of uploads to a slow target
+
+RSS of the server with 1000 uploads at once, MB, medians of five rounds, all
+servers side by side. TCP buffers were limited to 16 KiB so that the server and
+not the kernel holds the data. The slow target reads 8 KB/s of each upload.
+
+| | before | 32 KiB | 64 KiB | Hysteria |
+| --- | --- | --- | --- | --- |
+| open, nothing sent | 82 | 76 | 77 | 50 |
+| the target does not read | 115 | 113 | 112 | 88 |
+| slow target, 15 s | 130 | 152 | 159 | 118 |
+| slow target, 70 s | 158 | 193 | 206 | 155 |
+
+All four were still growing after 70 s.
+
+### Memory of silent connections
+
+RSS of the server with 1000 streams open, medians of five rounds, all servers
+side by side; the values of one server differ by 2 MB at most when idle. The
+idle ones echoed one byte, the others are silent after a download of 1000 KiB.
+Before is 7e7afd3d. After is this change, measured with blocks of 64 KiB, with the joined writes and a separate
+change to `buf.ReadVReader` that holds no buffers while a target is silent: the
+client's direction held 8 KiB per stream, the target's up to 64 KiB. The column
+"request returned" also gives the parsing storage of the request, 2112 bytes,
+back when the request is read and not when the stream ends. All values but those
+of the last row are MB.
+
+| | before | after | request returned | Hysteria |
+| --- | --- | --- | --- | --- |
+| no stream yet | 34 | | 35 | 21 |
+| 1000 idle | 82 | 75 | 73 | 59 |
+| 1000 after a download | 132 | 77 | 75 | 86 |
+| CPU of these downloads, ms | 7215 | 5874 | 5827 | 5881 |
+
+### Camouflage
+
+An upload read in larger steps can announce its credit in other packets, which a
+passive observer of sizes and timing could see. Captured from the server to the
+client at 300 Mbit/s and 50 ms RTT, 4 s of an upload, five rounds side by side,
+medians:
+
+| | before | after | Hysteria |
+| --- | --- | --- | --- |
+| packets per second | 5046 | 4988 | 5031 |
+| size, median / 90% / 99%, bytes | 34 / 34 / 37 | 34 / 34 / 37 | 34 / 34 / 37 |
+| gap, median / 90%, us | 168 / 383 | 168 / 389 | 168 / 381 |
+
+The differences are within those between rounds. Nothing changes before a client
+has logged in, so for a probe either. No classifier was tested.
+
+### Limitations
+
+- An upload to a slow target holds up to 32 KiB of buffers, where it held 8 KiB:
+  35 MB more for 1000 of them.
+- The ranges overlap: the medians point to 4-7% less CPU, which five rounds do
+  not prove. The speed on a limited link does not change.
+- WSL2 on a desktop CPU, one upload at a time.
