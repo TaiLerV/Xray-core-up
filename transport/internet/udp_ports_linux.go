@@ -85,7 +85,7 @@ func listenUDPPorts(ctx context.Context, addr *net.UDPAddr, ports []net.Port, so
 			_ = c.Close()
 			return nil, errors.New("failed to listen on UDP port ", port).Base(err)
 		}
-		socket, ok := conn.(*net.UDPConn)
+		socket, ok := SystemUDPConn(conn)
 		if !ok {
 			_ = conn.Close()
 			_ = c.Close()
