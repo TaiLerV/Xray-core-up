@@ -1230,8 +1230,12 @@ guard it.
     lines and `Host` are changed in each request on its way, with `rewriteHost` a whole
     URL in the first line as well, and nothing else is
     (`masquerade_http1_edit.go`). When it is not clear where a request ends (two
-    lengths, a length and chunks, an unknown coding), the site gets its header and
-    nothing after it, so that no second request hides in the first. A WebSocket
+    different lengths, a folded one, an unknown coding, a length and chunks in
+    HTTP/1.0), the site gets its header and
+    nothing after it, so that no second request hides in the first. nginx refuses
+    these at once; a site in Go takes some of them, and the visitor then waits for its
+    answer. With a length and chunks in HTTP/1.1 the chunks count, as RFC 9112 has it:
+    nginx answers 400, and Go and Caddy the request. A WebSocket
     works if it is the first request of its connection. An upgrade to `h2c` or TLS, which
     Apache can do, does not work with them: requests would go on unseen. A malformed
     `Host` is mended by `rewriteHost`, where nginx has a 400. A visitor who ends his side of TLS
@@ -1253,9 +1257,11 @@ guard it.
     in each answer and Go does not. A site that is not there still makes an
     empty 502. The preface of HTTP/2 becomes a request of HTTP/1.1 on such a
     connection, since Caddy would take it on a port without TLS. The site's
-    `Server` is not looked at there, so what it says is learned over HTTP/2 and
-    HTTP/3 only. Covered by `masquerade_http1_test.go` and
-    `masquerade_http1_edit_test.go`.
+    `Server` and `Via` are read there too, so such an answer can change the idle
+    times as one over HTTP/2 or HTTP/3 does. A user and password in the `url` are not
+    sent to the site over any version, as in upstream
+    (`TestMasqueradeProxyKeepsThePasswordOfTheURL`). Covered by `masquerade_http1_test.go`
+    and `masquerade_http1_edit_test.go`.
   - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
     is the site's own, behind Hysteria as well, where it was an empty 502 as in
     upstream and Hysteria 2.14. Only the
@@ -1413,14 +1419,22 @@ guard it.
     left out parameters with `;` or a wrong `%`, which a redirect shows. Both are
     so in upstream and in Hysteria 2.14. A type is no longer guessed for an
     answer without one.
-  - A GET, HEAD, OPTIONS, MKCOL, MOVE or COPY that does not say how long its body is goes to
+  - A GET, HEAD, OPTIONS, MKCOL, MOVE or COPY over HTTP/2 or HTTP/3 that does not say
+    how long its body is goes to
     the site without one, as soon as its header is there. Go would wait 200 ms
     for a body, and Caddy behind it answered only when the visitor had ended the
     stream; both answer at once themselves. A POST without its body still waits
-    for a site in Go. A site that reads such bodies does not get them.
+    for a site in Go. A site that reads such bodies does not get them. nginx 1.31.11
+    itself (2026-12-28) answers for a file at once as well, but gives an application
+    the body, and refuses MKCOL, MOVE and COPY of `dav_methods` with 415. Whether a body
+    follows shows only when it comes, and to wait for it, however shortly, would tell
+    this server from nginx for every site. A body in chunks over HTTP/1.1 is passed on
+    (`TestMasqueradeProxyKeepsChunkedBodies`).
   - An upload that breaks off or is malformed after its header resets the stream;
     it was answered with an empty 502, which the site never gives. nginx and Caddy
-    often answer it with a page.
+    often answer it with a page. Over HTTP/1.1 a body whose chunks are malformed gets
+    an empty 400 and the end of the connection, where nginx has a page with its 400
+    (`TestMasqueradeProxyRefusesMalformedChunks`).
   - A site that hangs up without an answer (`return 444` of nginx, `abort` of
     Caddy) resets the stream, or ends the connection over HTTP/1.1, for the
     visitor as well (`TestMasqueradeProxyHangsUpAsTheSite`). He got an empty 502,
@@ -1506,7 +1520,10 @@ guard it.
     the connection is handed to the site this is up to the site, but if it
     neither takes more of an upload nor says anything for 5 minutes, both
     connections are broken off: nobody reads from the visitor then, who may be
-    gone (`TestMasqueradeHTTP1StuckUploadEnds`).
+    gone (`TestMasqueradeHTTP1StuckUploadEnds`). A site that is only slow gets all
+    of it (`TestMasqueradeHTTP1SlowUploadGoesOn`). What it reads shows only when the
+    buffers of TCP have room again: on Linux one that read 1000 bytes a second was
+    kept, and one that read 200 was not.
   - With a masquerade an idle visitor is left as a web server leaves one. The
     TLS handshake and the first request have 60 s each (over HTTP/3 the first
     request 75 s; quic-go gives the handshake 10 s at most), and after an answer
