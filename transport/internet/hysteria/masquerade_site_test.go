@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +24,11 @@ import (
 // dialMasquerade returns a stranger's HTTP/3 connection to a server that
 // masquerades as the site at url.
 func dialMasquerade(t *testing.T, url string) *http3.ClientConn {
+	t.Helper()
+	return (&http3.Transport{DisableCompression: true}).NewClientConn(dialMasqueradeQUIC(t, url))
+}
+
+func dialMasqueradeQUIC(t *testing.T, url string) *quic.Conn {
 	t.Helper()
 	settings := hysteriaTestSettings(t)
 	settings.ProtocolSettings = &Config{Auth: "test", MasqType: "proxy", MasqUrl: url, MasqUrlInsecure: true}
@@ -42,7 +50,7 @@ func dialMasquerade(t *testing.T, url string) *http3.ClientConn {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.CloseWithError(0, "") })
-	return (&http3.Transport{DisableCompression: true}).NewClientConn(conn)
+	return conn
 }
 
 // openRequest sends the header of a request and leaves its stream open.
@@ -207,43 +215,62 @@ func TestMasqueradeProxyGuessesNoType(t *testing.T) {
 	}
 }
 
-// Go's HTTP/2 client takes 4 MiB of an answer ahead of whoever reads it, for
-// each of the thousand streams a visitor may open.
-func TestMasqueradeProxyTakesLittleAheadOfAVisitor(t *testing.T) {
-	const page = 8 << 20
-	written := make(chan int, 1)
-	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor != 2 {
-			t.Errorf("the site is asked over %s", r.Proto)
-		}
-		control := http.NewResponseController(w)
-		n := 0
-		for block := make([]byte, 16<<10); n < page; n += len(block) {
-			control.SetWriteDeadline(time.Now().Add(time.Second)) // nothing is taken any more
-			if _, err := w.Write(block); err != nil {
-				break
-			}
-			if err := control.Flush(); err != nil {
-				break
-			}
-		}
-		written <- n
-	}))
+// startHTTP2Site starts a site that has no HTTP/1.1, for which net/http would fall back.
+func startHTTP2Site(site *httptest.Server) {
 	site.EnableHTTP2 = true
-	site.StartTLS()
-	defer site.Close()
-	stream := openRequest(t, dialMasquerade(t, site.URL), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
-	if _, err := stream.ReadResponse(); err != nil {
-		t.Fatal(err)
-	}
-	// The window of the visitor takes 64 KiB.
-	select {
-	case n := <-written:
-		if n < 64<<10 || n > 320<<10 {
-			t.Errorf("%d KiB of the answer were taken for a visitor who does not read", n>>10)
+	site.Config.ErrorLog = log.New(io.Discard, "", 0)
+	site.TLS = &gotls.Config{GetConfigForClient: func(hello *gotls.ClientHelloInfo) (*gotls.Config, error) {
+		if slices.Contains(hello.SupportedProtos, "h2") {
+			return nil, nil
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("the site still writes")
+		return &gotls.Config{Certificates: site.TLS.Certificates, NextProtos: []string{"none"}}, nil
+	}}
+	site.StartTLS()
+}
+
+// Go's HTTP/2 client takes 4 MiB of an answer ahead of whoever reads it, for
+// each of the thousand streams a visitor may open, and Linux as much over HTTP/1.1.
+func TestMasqueradeProxyTakesLittleAheadOfAVisitor(t *testing.T) {
+	for version, start := range map[int]func(*httptest.Server){1: (*httptest.Server).StartTLS, 2: startHTTP2Site} {
+		const page = 8 << 20
+		written := make(chan int, 1)
+		site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor != version {
+				t.Errorf("the site is asked over %s", r.Proto)
+			}
+			control := http.NewResponseController(w)
+			n := 0
+			for block := make([]byte, 16<<10); n < page; n += len(block) {
+				control.SetWriteDeadline(time.Now().Add(time.Second)) // nothing is taken any more
+				if _, err := w.Write(block); err != nil {
+					break
+				}
+				if err := control.Flush(); err != nil {
+					break
+				}
+			}
+			written <- n
+		}))
+		site.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+			if state == http.StateNew { // what waits at the site is not counted
+				conn.(*gotls.Conn).NetConn().(*net.TCPConn).SetWriteBuffer(16 << 10)
+			}
+		}
+		start(site)
+		defer site.Close()
+		stream := openRequest(t, dialMasquerade(t, site.URL), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
+		if _, err := stream.ReadResponse(); err != nil {
+			t.Fatal(err)
+		}
+		// The window of the visitor takes 64 KiB.
+		select {
+		case n := <-written:
+			if n < 64<<10 || n > 320<<10*2/version { // Linux doubles what it is told
+				t.Errorf("%d KiB of the answer were taken over HTTP/%d for a visitor who does not read", n>>10, version)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("the site still writes")
+		}
 	}
 }
 
@@ -252,9 +279,8 @@ func TestMasqueradeProxyTakesLittleAheadOfAVisitor(t *testing.T) {
 func TestMasqueradeProxyHangsUpAsTheSite(t *testing.T) {
 	for _, overHTTP2 := range []bool{false, true} {
 		site := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
-		site.EnableHTTP2 = overHTTP2
 		if overHTTP2 {
-			site.StartTLS()
+			startHTTP2Site(site)
 		} else {
 			site.Start()
 		}
@@ -263,7 +289,7 @@ func TestMasqueradeProxyHangsUpAsTheSite(t *testing.T) {
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
 			rsp, err := conn.RoundTrip(httptest.NewRequestWithContext(t.Context(), method, "https://localhost/", nil))
 			var reset *http3.Error
-			if !errors.As(err, &reset) || !reset.Remote {
+			if !errors.As(err, &reset) || !reset.Remote || reset.ErrorCode != http3.ErrCodeGeneralProtocolError {
 				t.Errorf("%s: got %v and %v, want a reset", method, rsp, err)
 			}
 		}
@@ -296,23 +322,25 @@ func TestMasqueradeProxyAsksForThePathAsItIs(t *testing.T) {
 	}
 }
 
-// A site over HTTP/2 has the requests of all visitors on one connection, which
-// nginx ends for a header above its limit of 16 KB: that of one visitor must not
-// cost the others their answers.
-func TestMasqueradeProxyKeepsLongHeadersApart(t *testing.T) {
+// A site over TLS is asked over HTTP/1.1, which tells the order of its header. Over
+// HTTP/2 the requests of all visitors would also be on one connection, which nginx ends
+// for a header above its limit of 16 KB.
+func TestMasqueradeProxyAsksASiteOverTLSWithHTTP1(t *testing.T) {
 	asked := make(chan [2]string, 4)
 	site := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { asked <- [2]string{r.Proto, r.RemoteAddr} }))
 	site.EnableHTTP2 = true
+	site.TLS = &gotls.Config{NextProtos: []string{"h2", "http/1.1"}} // as nginx; httptest names h2 only
 	site.StartTLS()
 	defer site.Close()
 	conn := dialMasquerade(t, site.URL)
 	long := strings.Repeat("a", 16<<10)
 	for _, tt := range []struct{ path, name, value, proto string }{
-		{"/", "X-A", "1", "HTTP/2.0"},
+		{"/", "X-A", "1", "HTTP/1.1"},
 		{"/", "X-A", long, "HTTP/1.1"},
 		{"/", "X-" + long, "1", "HTTP/1.1"},
 		{"/" + long, "X-A", "1", "HTTP/1.1"},
-		{"/", "X-A", long[:8<<10], "HTTP/2.0"},
+		{"/", "X-A", long[:9<<10], "HTTP/2.0"}, // over HTTP/1.1 nginx takes 8 KB
+		{"/" + long[:9<<10], "X-A", "1", "HTTP/2.0"},
 	} {
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost"+tt.path, nil)
 		r.Header.Set(tt.name, tt.value)
@@ -322,7 +350,7 @@ func TestMasqueradeProxyKeepsLongHeadersApart(t *testing.T) {
 		}
 		rsp.Body.Close()
 		if got := <-asked; got[0] != tt.proto {
-			t.Errorf("the site was asked over %s for %d bytes, want %s", got[0], len(tt.path)+len(tt.name)+len(tt.value), tt.proto)
+			t.Errorf("the site was asked over %s for %d bytes", got[0], len(tt.path)+len(tt.name)+len(tt.value))
 		}
 	}
 }

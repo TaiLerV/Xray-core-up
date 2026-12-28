@@ -34,17 +34,32 @@ import (
 //   - It leaves out the body of a GET and the like that has not said how long it is.
 //     Go would wait 200 ms for one, and a site in Go then reads it before it
 //     answers, while web servers answer such a request when they have its header.
-//   - It sends a request with a long header over a connection of its own.
+//   - It tells in which order the header has come. Go does not do so over HTTP/2, so a
+//     site over TLS is asked over HTTP/1.1 for it, unless it has HTTP/2 only or the request
+//     a long line, which nginx takes over HTTP/2 only.
+//   - It sends a request with a header longer than that over a connection of its own.
 //   - It asks for a page if net/http answered "OPTIONS *" in place of a site that
 //     would get it over HTTP/3.
 type siteTransport struct {
 	*http.Transport
-	own *http.Transport // over HTTP/1.1 to a site that may be asked over HTTP/2, or nil
+	own       *http.Transport // over HTTP/1.1 to a site that may be asked over HTTP/2, or nil
+	onlyHTTP2 *atomic.Bool    // the site has refused HTTP/1.1, or nil without own
 }
 
 func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	malformed := func(name string, _ []string) bool { return !httpguts.ValidHeaderFieldName(name) }
 	r = r.WithContext(untracedContext{r.Context()})
+	var site atomic.Pointer[headRecorder]
+	order, _ := r.Context().Value(answerOrderKey{}).(*AnswerOrder)
+	if order != nil {
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			conn, _ := info.Conn.(*headRecorder)
+			if conn != nil {
+				conn.start()
+			}
+			site.Store(conn)
+		}}))
+	}
 	if r.ContentLength <= 0 {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions, "MKCOL", "MOVE", "COPY":
@@ -61,26 +76,48 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body, r.GetBody = body, body.again
 	}
 	transport := t.Transport
-	if t.own != nil && longHeader(r) {
+	if t.own != nil && !t.onlyHTTP2.Load() && overHTTP1(r, order != nil) {
 		transport = t.own
 	}
 	rsp, err := transport.RoundTrip(r)
+	if err != nil && transport != t.Transport && (errors.Is(err, ErrHTTP2Only) || refusesHTTP1(err)) { // nothing was sent
+		t.onlyHTTP2.Store(true)
+		transport = t.Transport
+		rsp, err = transport.RoundTrip(r)
+	}
 	if err != nil {
 		if body != nil && body.failed.Load() {
 			return nil, fmt.Errorf("%w: %w", errVisitorBody, err)
 		}
 		return nil, err
 	}
-	if _, http3Visitor := r.Context().Value(http3.ServerContextKey).(*http3.Server); http3Visitor && answeredByGo(r, rsp) {
+	_, http3Visitor := r.Context().Value(http3.ServerContextKey).(*http3.Server)
+	if http3Visitor && answeredByGo(r, rsp) {
 		rsp.Body.Close()
 		r = r.Clone(r.Context())
 		r.URL.Path = "/*"
 		r.Body, r.GetBody, r.ContentLength = nil, nil, 0 // it has been read
-		if rsp, err = t.Transport.RoundTrip(r); err != nil {
+		if rsp, err = transport.RoundTrip(r); err != nil {
 			return nil, err
 		}
 	}
-	if rsp.ContentLength < 0 {
+	if conn := site.Load(); conn != nil {
+		order.names = conn.names()
+	}
+	if caddy, _ := IsCaddy(rsp.Header); caddy {
+		if http3Visitor {
+			// Caddy announces HTTP/3 to the others only. It may be known by nothing else.
+			if order != nil {
+				order.hidesHTTP3 = true
+			} else {
+				rsp.Header.Del("Alt-Svc")
+			}
+			_, named := rsp.Header["Content-Length"]
+			if !named && (r.Method == http.MethodHead || !bodyAllowed(rsp.StatusCode)) {
+				rsp.Header.Set("Content-Length", "0") // as its quic-go does for an answer without a body
+			}
+		}
+	} else if rsp.ContentLength < 0 {
 		stall.LengthUnknown(r.Context())
 	}
 	if rsp.StatusCode == http.StatusNotModified {
@@ -99,20 +136,26 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // before, and that the request cannot be sent again.
 var errSiteHungUp = errors.New("the site hung up, and the body cannot be sent again")
 
-// longHeader reports whether r may break the limits that nginx has by default for a
-// header over HTTP/2: 16 KB for a field and 32 KB in all. It then closes the
-// connection, on which the requests of all visitors are.
-func longHeader(r *http.Request) bool {
-	const field, all = 15 << 10, 28 << 10
-	total := len(r.URL.RequestURI())
-	long := total > field
+// headerSize returns the length of the longest line in the header of r, and of all.
+func headerSize(r *http.Request) (longest, total int) {
+	longest = len(r.Method) + len(r.URL.RequestURI()) + len("  HTTP/1.1")
+	total = longest
 	for name, values := range r.Header {
 		for _, value := range values {
-			long = long || len(name) > field || len(value) > field
+			longest = max(longest, len(name)+len(value)+len(": "))
 			total += len(name) + len(value) + 32
 		}
 	}
-	return long || total > all
+	return longest, total
+}
+
+// overHTTP1 reports whether a site that speaks both is asked over HTTP/1.1: if the
+// order of its header is wanted, unless nginx would refuse a line over 8 KB there, or
+// if r may break the limits it has by default over HTTP/2, 16 KB for a field and 32 KB
+// in all. It then closes the connection, on which the requests of all visitors are.
+func overHTTP1(r *http.Request, ordered bool) bool {
+	longest, total := headerSize(r)
+	return longest > 15<<10 || total > 28<<10 || ordered && longest < 8<<10-2
 }
 
 // errVisitorBody says that a request failed because of what the visitor sent.

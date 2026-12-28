@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -304,7 +305,12 @@ func TestHTTP2ServerRefusesAStatusThatIsNone(t *testing.T) {
 // A 304 may name the length of the page that it does not have.
 func TestMasqueradePassesA304WithALength(t *testing.T) {
 	page := httptest.NewUnstartedServer(nil)
-	page.TLS = &gotls.Config{NextProtos: []string{http2.NextProtoTLS}}
+	page.TLS = &gotls.Config{NextProtos: []string{http2.NextProtoTLS}, GetConfigForClient: func(hello *gotls.ClientHelloInfo) (*gotls.Config, error) {
+		if slices.Contains(hello.SupportedProtos, http2.NextProtoTLS) {
+			return nil, nil
+		}
+		return &gotls.Config{Certificates: page.TLS.Certificates, NextProtos: []string{"none"}}, nil // no HTTP/1.1
+	}}
 	page.Config.TLSNextProto = map[string]func(*http.Server, *gotls.Conn, http.Handler){http2.NextProtoTLS: func(_ *http.Server, conn *gotls.Conn, _ http.Handler) {
 		io.ReadFull(conn, make([]byte, len(http2.ClientPreface)))
 		fr := http2.NewFramer(conn, conn)
@@ -325,7 +331,7 @@ func TestMasqueradePassesA304WithALength(t *testing.T) {
 	}}
 	page.StartTLS()
 	defer page.Close()
-	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: page.URL, UrlInsecure: true, UrlXForwarded: true})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: page.URL + "?", UrlInsecure: true, UrlXForwarded: true})
 	want := answer{status: http.StatusNotModified, length: "50"}
 	p := probe{method: http.MethodGet, path: "/"}
 	require.Equal(t, want, askHTTP3(t, addr, p))

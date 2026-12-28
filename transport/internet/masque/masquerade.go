@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 	"github.com/xtls/xray-core/transport/internet/stall"
@@ -50,7 +52,12 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
-	result := &webSite{dial: siteDialer(config)}
+	result := &webSite{forwarded: config.UrlXForwarded}
+	dial, host := siteDialer(config)
+	result.dial = dial
+	if config.UrlRewriteHost {
+		result.host = host
+	}
 	if strings.EqualFold(config.Type, "string") {
 		for name, value := range config.StringHeaders {
 			if strings.EqualFold(name, "Server") {
@@ -61,6 +68,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	connect := site
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
+		result.proxy = result.requests.Order(stall.LimitHTTP3(hysteria.PassOnBrokenAnswers(proxy)))
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
 		proxy.Transport = connectionTransport{proxy.Transport}
 		proxy.ModifyResponse = func(rsp *http.Response) error {
@@ -79,14 +87,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			w.Header().Set("Content-Length", "0")
 			siteError(w, r, err)
 		}
-		connect = &httputil.ReverseProxy{
-			Rewrite:        proxy.Rewrite,
-			Transport:      connectTransport{proxy.Transport},
-			BufferPool:     proxy.BufferPool,
-			ErrorLog:       proxy.ErrorLog,
-			ModifyResponse: proxy.ModifyResponse,
-			ErrorHandler:   proxy.ErrorHandler,
-		}
+		connect = hysteria.ConnectProxy(proxy)
 	}
 	result.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !proxied && r.ProtoMajor >= 2 {
@@ -120,35 +121,27 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		r.Header = http.Header{"User-Agent": r.Header["User-Agent"]}
 		r.Body = http.NoBody
 		r.ContentLength = 0
-		if proxied {
-			// ReverseProxy refuses CONNECT itself, with an empty 502. The site is
-			// asked instead: connectTransport puts the method back.
-			r.Method = http.MethodGet
-		}
 		connect.ServeHTTP(w, r)
 	})
-	result.Handler = stall.LimitHTTP3(result.Handler)
+	result.Handler = result.requests.Order(stall.LimitHTTP3(result.Handler))
 	return result, nil
 }
 
 // webSite is a masquerade that remembers which server the site says it is.
 type webSite struct {
 	http.Handler
-	dial  func(context.Context) (net.Conn, error) // nil if the site is only asked, by Handler
-	caddy atomic.Bool
+	dial      func(context.Context) (net.Conn, error) // nil if the site is only asked, by Handler
+	forwarded bool                                    // the site wants to know who asks
+	host      string                                  // the site is asked for it in place of the one the visitor names, or ""
+	proxy     http.Handler                            // to the site, or nil if there is none
+	requests  hysteria.RequestStreams
+	caddy     atomic.Bool
 }
 
-// learn looks at the header of an answer. Caddy leaves its name out of what it has
-// from another server, but for Via. An answer without a name tells nothing.
+// learn looks at the header of an answer.
 func (s *webSite) learn(header http.Header) {
-	server := header.Get("Server")
-	for _, via := range header["Via"] {
-		if strings.HasSuffix(via, " Caddy") {
-			server = "Caddy"
-		}
-	}
-	if server != "" {
-		s.caddy.Store(strings.HasPrefix(server, "Caddy"))
+	if caddy, known := hysteria.IsCaddy(header); known {
+		s.caddy.Store(caddy)
 	}
 }
 
@@ -416,28 +409,6 @@ func (w *pageWriter) finish() {
 	}
 }
 
-// connectTransport sends its requests as CONNECT.
-type connectTransport struct {
-	http.RoundTripper
-}
-
-func (t connectTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	r.Method = http.MethodConnect
-	rsp, err := t.RoundTripper.RoundTrip(r)
-	if err != nil || rsp.StatusCode < 200 || rsp.StatusCode > 299 {
-		return rsp, err
-	}
-	// To whoever asked, a 2xx is an open tunnel.
-	rsp.Body.Close()
-	body := http.StatusText(http.StatusMethodNotAllowed) + "\n"
-	rsp.StatusCode = http.StatusMethodNotAllowed
-	rsp.Header = http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "Date": rsp.Header["Date"], "Server": rsp.Header["Server"]}
-	rsp.Body = io.NopCloser(strings.NewReader(body))
-	rsp.ContentLength = int64(len(body))
-	return rsp, nil
-}
-
 func connectionState(conn net.Conn) *gotls.ConnectionState {
 	if conn, ok := conn.(interface{ ConnectionState() gotls.ConnectionState }); ok {
 		state := conn.ConnectionState()
@@ -502,3 +473,44 @@ func (l *oneConnListener) Accept() (net.Conn, error) {
 
 func (l *oneConnListener) Close() error   { return nil }
 func (l *oneConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+// http3Visitor is what a stream knows of its connection.
+type http3Visitor struct {
+	conn *quic.Conn
+	idle *visitorIdle
+}
+
+type http3VisitorKey struct{}
+
+// dispatchHTTP3 answers what nginx refuses, before http3 resets it.
+func (l *Listener) dispatchHTTP3(_ http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+	site, ok := l.masquerade.(*webSite)
+	if err != nil || !ok {
+		return false, nil
+	}
+	site.requests.Add(stream)
+	visitor, ok := stream.Context().Value(http3VisitorKey{}).(*http3Visitor)
+	if !ok || site.proxy == nil || visitor.conn == nil || l.siteIsCaddy() {
+		return false, nil
+	}
+	state := visitor.conn.ConnectionState().TLS
+	return site.requests.Refuse(stream, visitor.conn.RemoteAddr().String(), &state, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer visitor.idle.end()
+		if !visitor.idle.begin() {
+			panic(http.ErrAbortHandler)
+		}
+		site.proxy.ServeHTTP(w, r)
+	})), nil
+}
+
+// refuse is hysteria.ServeRefusal for a visitor over HTTP/2.
+func (l *Listener) refuse(ctx context.Context, w http.ResponseWriter, fields []hysteria.HeaderField, remote string, state *gotls.ConnectionState) (served bool, server string) {
+	if l.siteIsCaddy() {
+		return false, "Caddy"
+	}
+	site, ok := l.masquerade.(*webSite)
+	if !ok || site.proxy == nil {
+		return false, "unknown"
+	}
+	return hysteria.ServeRefusal(ctx, w, fields, 2, remote, state, site.proxy)
+}
