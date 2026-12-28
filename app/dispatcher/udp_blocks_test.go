@@ -10,11 +10,15 @@ import (
 	"testing"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 )
@@ -25,6 +29,8 @@ type portRouter struct {
 	tags  map[net.Port]string
 	err   error // for a port without a tag
 	asked []string
+	// running are those of asked that were asked for a session that has its route
+	running []string
 }
 
 func (r *portRouter) PickRouteTag(ctx routing.Context) (string, string, error) {
@@ -33,6 +39,9 @@ func (r *portRouter) PickRouteTag(ctx routing.Context) (string, string, error) {
 		target = ips[0].String()
 	}
 	r.asked = append(r.asked, fmt.Sprintf("%s:%d %s %s %s %s", target, ctx.GetTargetPort(), ctx.GetNetwork().SystemString(), ctx.GetInboundTag(), ctx.GetUser(), ctx.GetProtocol()))
+	if view, ok := ctx.(*routing_session.Context); ok && view.Running {
+		r.running = append(r.running, r.asked[len(r.asked)-1])
+	}
 	if tag, ok := r.tags[ctx.GetTargetPort()]; ok {
 		return tag, "", nil
 	}
@@ -235,6 +244,10 @@ func TestUDPSessionAsksOncePerDestination(t *testing.T) {
 	want := []string{"192.0.2.1:1000 udp in  stun", "192.0.2.1:29999 udp in  stun", "a.example:5 udp in  stun"}
 	if !slices.Equal(router.asked, want) {
 		t.Errorf("the router was asked %q, want %q", router.asked, want)
+	}
+	// a webhook tells of the first only, see TestWebhookTellsOfASessionOnce
+	if !slices.Equal(router.running, want[1:]) {
+		t.Errorf("asked for a running session: %q, want %q", router.running, want[1:])
 	}
 }
 
@@ -455,5 +468,73 @@ func TestUDPSessionLeavesReleasedDatagramsAlone(t *testing.T) {
 		if mb, dropped := r.drop(mb); !dropped || len(mb) != 0 {
 			t.Fatal("a blocked datagram passed")
 		}
+	}
+}
+
+// waitingDNS answers no lookup before its context or the test ends.
+type waitingDNS struct {
+	asked   chan struct{}
+	testEnd <-chan struct{}
+}
+
+func (c waitingDNS) LookupIP(ctx context.Context, _ string, _ dns.IPOption) ([]net.IP, uint32, error) {
+	c.asked <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	case <-c.testEnd:
+		return nil, 0, errors.New("the test is over")
+	}
+}
+
+// The end of a session ends the lookup that a new destination waits for, and
+// does not pass the datagram whose rules it left unasked.
+func TestUDPSessionEndsItsLookup(t *testing.T) {
+	for _, strategy := range []router.Config_DomainStrategy{router.Config_IpIfNonMatch, router.Config_IpOnDemand} {
+		t.Run(strategy.String(), func(t *testing.T) {
+			ipRules, err := geodata.ParseIPRules([]string{"203.0.113.0/24"})
+			common.Must(err)
+			client := waitingDNS{asked: make(chan struct{}, 1), testEnd: t.Context().Done()}
+			r := new(router.Router)
+			common.Must(r.Init(context.Background(), &router.Config{
+				DomainStrategy: strategy,
+				Rule:           []*router.RoutingRule{{TargetTag: &router.RoutingRule_Tag{Tag: "block"}, Ip: ipRules}},
+			}, client, nil, nil))
+			direct := new(captureOutbound)
+			d := new(DefaultDispatcher)
+			d.init(&portOutbounds{handlers: map[string]outbound.Handler{"block": new(blockingOutbound)}, fallback: direct}, r, &policy.Instance{}, nil, nil)
+			source := &datagramSource{batches: []buf.MultiBuffer{datagramsTo("blocked.example:1000")}, end: io.EOF}
+			ctx, end := context.WithCancel(context.Background())
+			defer end()
+			if err := d.DispatchLink(ctx, udpDestination("192.0.2.1:1000"), &buf.Link{Reader: source, Writer: buf.Discard}); err != nil {
+				t.Fatal(err)
+			}
+			passed, ended := 0, make(chan error, 1)
+			go func() {
+				for {
+					mb, err := direct.reader.ReadMultiBuffer()
+					passed += len(mb)
+					buf.ReleaseMulti(mb)
+					if err != nil {
+						ended <- err
+						return
+					}
+				}
+			}()
+			select {
+			case <-client.asked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no lookup")
+			}
+			end()
+			select {
+			case err := <-ended:
+				if err != io.EOF || passed != 0 {
+					t.Errorf("%d datagrams passed unasked, and the session ended with %v", passed, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("the lookup outlived the session")
+			}
+		})
 	}
 }
