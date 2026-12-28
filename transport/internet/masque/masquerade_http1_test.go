@@ -2,6 +2,7 @@ package masque
 
 import (
 	"bufio"
+	"context"
 	gotls "crypto/tls"
 	"fmt"
 	"io"
@@ -11,7 +12,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -350,7 +353,11 @@ func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
 				return
 			}
 			fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size+8)
-			<-ended
+			select {
+			case <-ended:
+			case <-t.Context().Done():
+				return
+			}
 			conn.Write(make([]byte, size))
 			below := conn
 			if c, ok := conn.(*gotls.Conn); ok {
@@ -371,7 +378,7 @@ func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
 			}
 		}
 	}
-	plain := "http://" + bareSite(t, "tcp", "127.0.0.1:0", serve(answerPause/4)).Addr().String()
+	plain := "http://" + bareSite(t, "tcp", "127.0.0.1:0", serve(answerPause*2)).Addr().String()
 	certificate, _ := cert.MustGenerate(nil)
 	pair, err := gotls.X509KeyPair(certificate.ToPEM())
 	require.NoError(t, err)
@@ -434,4 +441,108 @@ func TestMasqueradeHTTP1ReadsOnAfterAnUnclearRequest(t *testing.T) {
 	_, err = io.ReadFull(conn, got)
 	require.NoError(t, err)
 	require.Equal(t, page, string(got))
+}
+
+// handInBubble hands a visitor's connection to a site that is the other end of a
+// pipe, where every write waits for its reader, and returns the visitor's end.
+func handInBubble(t *testing.T, s *webSite, site func(conn stdnet.Conn)) (visitor stdnet.Conn, handed <-chan struct{}) {
+	t.Helper()
+	siteEnd, atSite := stdnet.Pipe()
+	visitor, conn := stdnet.Pipe()
+	var served sync.WaitGroup
+	t.Cleanup(func() {
+		for _, end := range []stdnet.Conn{siteEnd, atSite, visitor, conn} {
+			end.Close()
+		}
+		served.Wait()
+	})
+	s.dial = func(context.Context) (stdnet.Conn, error) { return siteEnd, nil }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handHTTP1(t.Context(), conn)
+	}()
+	served.Go(func() { site(atSite) })
+	return visitor, done
+}
+
+const uploadHeader = "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000\r\n\r\n"
+
+// A site that takes no more of an upload and says nothing would hold the
+// connection for ever: nobody reads from the visitor, who may be gone.
+func TestMasqueradeHTTP1StuckUploadEnds(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		visitor, handed := handInBubble(t, &webSite{}, func(conn stdnet.Conn) { io.ReadFull(conn, make([]byte, 10)) })
+		go io.WriteString(visitor, uploadHeader)
+		synctest.Wait()
+		visitor.Close()
+		select {
+		case <-handed:
+		case <-time.After(time.Hour):
+			t.Error("the connection is still held")
+		}
+	})
+}
+
+// The answer of a site that leaves the upload unread goes on for as long as it takes.
+func TestMasqueradeHTTP1LongAnswerBesideAnUploadLeftUnread(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		const parts = 60
+		visitor, handed := handInBubble(t, &webSite{}, func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, 10))
+			for range parts {
+				time.Sleep(time.Minute)
+				io.WriteString(conn, "part")
+			}
+			conn.Close()
+		})
+		go io.WriteString(visitor, uploadHeader)
+		got := make([]byte, parts*len("part"))
+		_, err := io.ReadFull(visitor, got)
+		require.NoError(t, err)
+		receive(t, handed)
+	})
+}
+
+// A visitor who leaves in the middle of the answer takes his unread upload with him.
+func TestMasqueradeHTTP1UploadLeftUnreadEndsWithItsVisitor(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		visitor, handed := handInBubble(t, &webSite{}, func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, 10))
+			for {
+				if _, err := io.WriteString(conn, "part"); err != nil {
+					return
+				}
+				time.Sleep(time.Second)
+			}
+		})
+		go io.WriteString(visitor, uploadHeader)
+		_, err := io.ReadFull(visitor, make([]byte, 4))
+		require.NoError(t, err)
+		visitor.Close()
+		select {
+		case <-handed:
+		case <-time.After(10 * time.Second):
+			t.Error("the connection is still held")
+		}
+	})
+}
+
+// The same where the visitor goes on before the site has said whether it leaves HTTP.
+func TestMasqueradeHTTP1UnansweredUpgradeEnds(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		visitor, handed := handInBubble(t, &webSite{forwarded: true}, func(conn stdnet.Conn) { io.Copy(io.Discard, conn) })
+		go io.WriteString(visitor, "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nearly")
+		synctest.Wait()
+		visitor.Close()
+		select {
+		case <-handed:
+		case <-time.After(time.Hour):
+			t.Error("the connection is still held")
+		}
+	})
 }

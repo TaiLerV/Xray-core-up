@@ -1236,8 +1236,12 @@ guard it.
     Apache can do, does not work with them: requests would go on unseen. A malformed
     `Host` is mended by `rewriteHost`, where nginx has a 400. A visitor who ends his side of TLS
     but not of TCP has that passed on to a site over TLS. A site without TLS can only be
-    told of an end of TCP, which nginx takes for the end of the visitor. It is told when it
-    has said nothing for 200 ms, so a slower application gives him no answer. With a path or a query in
+    told of an end of TCP, which nginx takes for the end of the visitor, so both
+    sides are followed to where each message ends (`masquerade_http1_messages.go`),
+    and the site is told as soon as it owes no answer: nginx closes such a
+    connection at once, and does so here too
+    (`TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing`). Where the messages cannot
+    be told apart, it is told when it has said nothing for 200 ms. With a path or a query in
     the `url`, Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
@@ -1321,11 +1325,54 @@ guard it.
     The masquerade answered, tunnels of Mihomo and PrizrakCore worked over
     HTTP/3 and HTTP/2, and one of each lived through 200 s of silence. With the
     clients' default `mtu` of 1280 the first request over HTTP/3 took 3.4 to
-    3.6 s in 4 of 6 tunnels: their QUIC packets start too small for a full
-    packet inside. `mtu: 1200` in the client avoids it (0.4 s). A tunnel over
+    3.6 s in 4 of 6 tunnels. Their QUIC packets start at 1242 bytes, which
+    leaves 1203 for a packet inside, and the client's connect-ip-go tells its
+    TCP that 1280 fit whatever the real limit is. So a segment of 1280, such as
+    the first of a long ClientHello, is only sent again after 1 and 2 s, until
+    path MTU discovery has raised the limit. With the real limit in that ICMP
+    message the same request took 0.34 s instead of 3.38 (6 of 6, 40 ms RTT).
+    `mtu: 1200` in the client avoids it (0.4 s). A tunnel over
     HTTP/3 was slower than over HTTP/2 (28 to 35 against 75 Mbit/s down), as on
     an emulated path without loss; the cause is not known. No network with a
     censor was tested.
+  - Both again on 2026-12-28, with the answers in the way of the site: 120
+    loads each of the same sites from nginx, Caddy and the masquerades of this
+    listener and of Hysteria before either. nDPI took all of them and the 600
+    tunnels for QUIC or TLS, and named for a page from the masquerade the one
+    risk it named for a page straight from the site (over HTTP/2 for all but one
+    or two of 240 connections). With the same three features the random forest
+    still told the pages of every masquerade from those of nginx and Caddy, over
+    HTTP/3 and HTTP/2 alike (AUC 0.997 to 1.0), and the tunnels from the pages,
+    also after the change of the congestion control below. The sizes of the
+    packets differ (those of nginx start at 1200 bytes, those of Hysteria at
+    1280), but which feature told them was not measured. Two runs of the same
+    server it could not tell apart (AUC 0.44 to 0.56). Packets of 60 to 200
+    bytes, which the headers of an answer without its body make, were 0.3% of
+    what this listener sent before nginx, against 2.2% before the change and 0.2%
+    from nginx; they were 1.6% from Hysteria before nginx (3.4% before the
+    change) and 1.6% from this listener before Caddy, which itself has 2.3%. Over
+    the internet (one server with nginx 1.31.11, Caddy and the inbounds, 40 ms),
+    127 of 128 requests over HTTP/1.1, 118 over HTTP/2 and 107 over HTTP/3 were
+    answered as by nginx, the order of the headers over HTTP/1.1 and HTTP/2
+    included, and the tunnels of both clients worked over MASQUE and Hysteria. No
+    network with a censor was tested.
+  - The congestion control of the inbound (BBR unless `quicParams` names `reno`
+    or `force-brutal`) is given to a connection when its first tunnel opens, as
+    Hysteria does after the authentication
+    (`TestCongestionControlIsForTunnels`). Until then it has the one of quic-go,
+    as Caddy. With BBR for everyone a visitor had in the median 2.8 MB of a page
+    of 4 MB after 0.8 s, against 0.9 from nginx and 1.1 from Caddy, on 20
+    emulated paths; without it 1.0 MB from a site in Caddy and 2.4 from one in
+    nginx, with a spread as wide as that of Caddy. On a path without loss there
+    is no such difference between BBR, quic-go's own and Caddy, and nginx is
+    several times slower than all of them.
+  - BBR and Brutal learn the size of the packets from those that arrive, for
+    MASQUE, Hysteria and XHTTP. quic-go tells it only while path MTU discovery
+    goes on, and a control given after that kept 1280 bytes for packets of 1439:
+    Brutal then sent one packet at a time on a path with a very short round trip,
+    64 datagrams in 1.6 s instead of 0.04 to 0.08 s on loopback. The code of the
+    original Hysteria does the same after a late authentication (read, not run)
+    (`TestSenderLearnsThePacketSize`).
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
@@ -1382,6 +1429,9 @@ guard it.
     ends for a header above its limits (16 KB for a field, 32 KB in all), so that one
     visitor could break off the answers of the others, and the order of an nginx site
     is guessed from what it sends first.
+    That a site speaks HTTP/2 only, or names no protocol, is remembered for a
+    minute, so for as long after a change of the site its HTTP/1.1 visitors can
+    get Go's own answers, or none (`TestHTTP1DialerForgetsTheProtocolOfTheSite`).
   - The path reaches the site as the visitor wrote it: Go made `%7C` of a `|`,
     which a redirect shows. Behind an `HTTP_PROXY` it still does.
   - What Go refuses in a request over HTTP/1.1 and web servers over HTTP/3 do not is
@@ -1405,6 +1455,9 @@ guard it.
       with `GET *`. A GET or HEAD with the headers of HTTP/1.1 connections gets its
       page without them if the site says it is nginx before 1.31.0, as those serve it
       (a request with a body over HTTP/3 still gets the 400). Behind Caddy, and all others, the stream is reset.
+      The answer to a malformed HEAD over HTTP/2 carries the page if the request has
+      a field that the framer of golang.org/x/net refuses, such as a name in upper
+      case: it does not tell the method then, and nginx sends the header only.
     - A site that hangs up resets the stream with the code of nginx's
       `return 444`, or of Caddy's `abort`. nginx's own 408 and 499 say another.
     - After nginx's 405 for an upload over HTTP/2 the stream is reset with NO_ERROR,
@@ -1435,7 +1488,11 @@ guard it.
     announced limit; upstream answers those.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
     takes no data for 60 s, is disconnected, as by nginx. An upload that the
-    site leaves unread has 60 s in all, after which the connection closes.
+    site leaves unread has 60 s in all, after which the connection closes. Where
+    the connection is handed to the site this is up to the site, but if it
+    neither takes more of an upload nor says anything for 5 minutes, both
+    connections are broken off: nobody reads from the visitor then, who may be
+    gone (`TestMasqueradeHTTP1StuckUploadEnds`).
   - With a masquerade an idle visitor is left as a web server leaves one. The
     TLS handshake and the first request have 60 s each (over HTTP/3 the first
     request 75 s; quic-go gives the handshake 10 s at most), and after an answer

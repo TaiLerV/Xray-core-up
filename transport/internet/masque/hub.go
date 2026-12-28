@@ -134,6 +134,17 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 	return l.serveHTTP3(tlsConfig.GetTLSConfig(), quicConfig, quicParams)
 }
 
+// useCongestion gives a connection the configured congestion control. Tests replace it.
+var useCongestion = func(conn *quic.Conn, quicParams *internet.QuicParams) {
+	switch quicParams.Congestion {
+	case "reno":
+	case "", "bbr", "brutal":
+		congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
+	case "force-brutal":
+		congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
+	}
+}
+
 // serveHTTP3 serves what comes to pktConn.
 func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config, quicParams *internet.QuicParams) error {
 	var resetKey *quic.StatelessResetKey
@@ -156,13 +167,11 @@ func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config
 		EnableDatagrams:  true,
 		StreamDispatcher: l.dispatchHTTP3,
 		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
-			switch quicParams.Congestion {
-			case "reno":
-			case "", "bbr", "brutal":
-				congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
-			case "force-brutal":
-				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
-			}
+			// Only a tunnel takes it, as in Hysteria: a site that sends its pages
+			// with BBR or Brutal is told from one that does not.
+			ctx = context.WithValue(ctx, tunnelCongestionKey{}, sync.OnceFunc(func() {
+				useCongestion(conn, quicParams)
+			}))
 			ctx = context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
 			if l.masquerade != nil {
 				idle := newVisitorIdle(func(bool) time.Duration { return l.idleTimeout() }, func() { conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), l.idleReason()) })
@@ -396,8 +405,15 @@ func (c *ServerConn) Accept() (*connectip.Conn, error) {
 		c.mu.Lock()
 		c.ipConn = ipConn
 		c.mu.Unlock()
-		if idle, ok := c.request.Context().Value(visitorIdleKey{}).(*visitorIdle); ok && err == nil {
-			idle.stop() // a user from now on
+		if err != nil {
+			return
+		}
+		// a user from now on
+		if idle, ok := c.request.Context().Value(visitorIdleKey{}).(*visitorIdle); ok {
+			idle.stop()
+		}
+		if use, ok := c.request.Context().Value(tunnelCongestionKey{}).(func()); ok {
+			use()
 		}
 	})
 	if err != nil {
