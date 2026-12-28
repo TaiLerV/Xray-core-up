@@ -116,7 +116,7 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 
 					addConn:        h.addConn,
 					udpIdleTimeout: time.Duration(h.config.UdpIdleTimeout) * time.Second,
-					physicalPeer:   h.conn.RemoteAddr(),
+					physicalPeer:   internet.UDPPortsPeer(h.conn.RemoteAddr()),
 				}
 				go udpSM.clean()
 				go udpSM.run()
@@ -147,6 +147,7 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.AuthHTTP(w, r) {
 		return
 	}
+	r.RemoteAddr = internet.UDPPortsPeer(h.conn.RemoteAddr()).String()
 	if r.Body != nil {
 		// ReverseProxy closes it when the site has answered, which tells the visitor
 		// H3_REQUEST_CANCELLED. The server says H3_NO_ERROR, as web servers do.
@@ -174,7 +175,7 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			return false, nil
 		}
 		state := h.conn.ConnectionState().TLS
-		return h.requests.Refuse(stream, h.conn.RemoteAddr().String(), &state, h.masqHandler), nil
+		return h.requests.Refuse(stream, internet.UDPPortsPeer(h.conn.RemoteAddr()).String(), &state, h.masqHandler), nil
 	}
 
 	switch ft {
@@ -186,8 +187,8 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 		h.addConn(ContextWithUser(h.ctx, user), &interConn{
 			stream:       stream,
 			local:        h.conn.LocalAddr(),
-			remote:       h.conn.RemoteAddr(),
-			physicalPeer: h.conn.RemoteAddr(),
+			remote:       internet.UDPPortsPeer(h.conn.RemoteAddr()),
+			physicalPeer: internet.UDPPortsPeer(h.conn.RemoteAddr()),
 
 			lock: make(chan struct{}, 1),
 		})
@@ -344,7 +345,11 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		quicConfig.MaxIncomingStreams = 1024
 	}
 
-	pktConn, reached, err := streamSettings.FinalMask.ListenUDPForQUIC(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
+	finalMask := streamSettings.FinalMask
+	if ports := internet.ListenPortsFromContext(ctx); len(ports) > 1 {
+		finalMask = finalMask.WithListenPorts(ports)
+	}
+	pktConn, reached, err := finalMask.ListenUDPForQUIC(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
 	if err != nil {
 		return nil, err
 	}
