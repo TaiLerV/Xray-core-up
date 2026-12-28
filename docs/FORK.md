@@ -1837,6 +1837,75 @@ guard it.
   bytes it had acknowledged. Covered by
   `TestTCPSegmentPutTogetherWithSegments` in
   `proxy/tun/fragment_kept_test.go`.
+- Through a tunnel (WireGuard in and out without a kernel TUN, and MASQUE in
+  and out: `Remote` in `proxy/tun`), the TCP of the userspace stack sends by
+  a variant of BBR version 3 (`proxy/tun/tcp_bbr.go`, after
+  draft-ietf-ccwg-bbr-05), where
+  upstream halves its window for every loss, takes any segment that overtakes
+  another for a loss, and sends a window at once. A client on quic-go holds 32
+  datagrams of a tunnel and drops the rest, so that window was halved every
+  second or two also when the path lost nothing. A segment counts as lost when
+  three later parts, or more than two segments, have come (as in RFC 6675), or
+  the last of what was sent. A system that does not offer SACK is sent to as
+  before, as it does not say what has arrived. The TUN inbound is unchanged.
+  Where it departs from the draft:
+  - a loss counts as too much only when it is above 2% by more than chance,
+    counted over several round trips when few segments are on the way;
+  - the window follows the smoothed round trip as well, for paths whose queue
+    others keep full;
+  - four round trips with less than 60% of the expected rate lower that rate at
+    once;
+  - more is tried after 63 round trips, or after as many as segments fit the
+    path, and from 16 on already when 2 to 3 s have passed or too much was lost;
+  - there was too little to send when an eighth of a round trip passed in which
+    more could have been sent, not whenever everything is sent: a relay always
+    waits a little for the next piece;
+  - what was sent again is sent once more when its answer is late, each time
+    after twice as long, up to 64 times, and only while anything arrives.
+    Otherwise, and when the one that is waited for was sent again three times,
+    the retransmission timer runs as well, which gives up as before;
+  - a loss counts when it is sent again. What was sent before a retransmission
+    timeout does not count when it is sent again for the first time after it, as
+    that says nothing about the path of now. The window of before is not
+    restored after a loss or a timeout, only after the round trip was looked
+    for;
+  - left out as nothing got worse without them, neither the tests nor 310 random
+    paths: the limit that startup takes from its losses, and the lower bound of
+    the time that a rate is measured over;
+  - simpler, and not compared with the draft: the window has room for 3 ms more
+    instead of a measured one for acknowledgments that come late and together,
+    and the round trip is looked for after 10 s, as long as the shortest one
+    counts, instead of 5.
+
+  What an observer sees: the bytes of a packet are made as before. Before the
+  first answer up to 32 segments are sent instead of ten, if the client takes
+  as many. At most ten of them, or what is sent in a millisecond, go at once,
+  where a whole window did. More packets are on the way. When the client is
+  gone, about as little is sent as before, until the connection ends. Nobody
+  without the key of a peer or the login of a user reaches this TCP, so it
+  answers no probe.
+  Whether that tells more to a passive classifier was looked at for MASQUE only,
+  as every WireGuard packet names its type in the clear. A random forest over
+  sizes and times (120 page loads per kind, 12 sites, 40 ms, no loss, folds by
+  site) told the tunnel from pages of nginx and Caddy with an AUC of 0.99 to
+  1.00 both before and after. Before and after are told from each other with
+  0.72 to 0.91 over HTTP/3 and 0.87 to 0.97 over HTTP/2, where two series of the
+  same build have 0.52 to 0.76. nDPI 6.0 gives the same protocol, risks and JA4
+  for both. So over this sample the tunnel was as easy to find before as after.
+  That says nothing of single flows, nor of other sites, paths and classifiers.
+  Covered by the `TestBBR*` tests in `proxy/tun/tcp_bbr_test.go`, which play a
+  path in the time of `testing/synctest`: random loss, reordering, short
+  queues, queues of others, a path that becomes slower or faster or is gone for
+  a while, pauses, slow sites and receivers, and several connections on one
+  narrow path. `TestWireGuardSpeed` in `testing/tunnelspeed` measures it between
+  two processes. `proxy/tun/BASELINE.md` has the numbers: at 40 ms a download
+  through MASQUE over HTTP/3 has 121 Mbit/s instead of 17, and with 0.3% of the
+  packets lost 81 instead of 5.
+  What it costs: up to 124 MB of memory instead of 79 for a fast download, and
+  on a narrow path with many downloads three to four times as many packets are
+  lost as before, as BBR does not give way to loss at once. Beside another TCP
+  on a path whose queue is a third of what fits the path, a tunnel takes most of
+  it. No path of the real internet was measured.
 - The server side of the `proxy-protocol` TCP mask (upstream's 7daa8e4b)
   reads the PROXY header with the fork's wrapper, the one behind sockopt
   `acceptProxyProtocol` (`internet.AcceptProxyProtocol`), where upstream
