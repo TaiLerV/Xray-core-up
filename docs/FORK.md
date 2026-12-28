@@ -1241,7 +1241,10 @@ guard it.
     and the site is told as soon as it owes no answer: nginx closes such a
     connection at once, and does so here too
     (`TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing`). Where the messages cannot
-    be told apart, it is told when it has said nothing for 200 ms. With a path or a query in
+    be told apart, it is told when it has said nothing for 200 ms. A site
+    known as Caddy is told at once: Caddy gives up its answer on the end of TLS
+    as well, with a 499 of its own. Before the first answer the site is taken for
+    nginx. With a path or a query in
     the `url`, Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
@@ -1354,7 +1357,8 @@ guard it.
     the internet (one server with nginx 1.31.11, Caddy and the inbounds, 40 ms),
     127 of 128 requests over HTTP/1.1, 118 over HTTP/2 and 107 over HTTP/3 were
     answered as by nginx, the order of the headers over HTTP/1.1 and HTTP/2
-    included, and the tunnels of both clients worked over MASQUE and Hysteria. No
+    included, as on the bench (127, 118, 106), and the tunnels of both clients
+    worked over MASQUE and Hysteria. No
     network with a censor was tested.
   - The congestion control of the inbound (BBR unless `quicParams` names `reno`
     or `force-brutal`) is given to a connection when its first tunnel opens, as
@@ -1370,7 +1374,9 @@ guard it.
     MASQUE, Hysteria and XHTTP. quic-go tells it only while path MTU discovery
     goes on, and a control given after that kept 1280 bytes for packets of 1439:
     Brutal then sent one packet at a time on a path with a very short round trip,
-    64 datagrams in 1.6 s instead of 0.04 to 0.08 s on loopback. The code of the
+    64 datagrams of 1280 bytes in 1.6 s instead of 0.04 to 0.08 s (2 MB/s
+    configured, loopback on linux/amd64, five runs of each in turn, 2026-12-28; on
+    a longer path the window is larger than a packet anyway). The code of the
     original Hysteria does the same after a late authentication (read, not run)
     (`TestSenderLearnsThePacketSize`).
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
@@ -1422,6 +1428,14 @@ guard it.
   - A visitor who names no host (over HTTP/2, or with an empty `Host`) is taken to
     mean the name of his TLS handshake. Go named the host of the `url`, and a
     redirect of the site told him that.
+  - On 2026-12-28 some 55 requests over HTTP/1.1 whose visitor ends TLS but not TCP
+    got the answers and ends of nginx 1.31.11 and of Caddy v2.11.9, but for these:
+    before nginx with `xForwarded`, a request with a length and chunks has its
+    400 at once and the end of the connection after 5 s. Before Caddy the end comes
+    at once where Caddy waits for 0.5 s (a body it leaves unread, a line that is
+    too long), the preface of HTTP/2 gets a 400 in place of a 404, and garbage of
+    less than 24 bytes nothing if the site has no TLS, in place of a 400. nginx
+    mostly ends TCP alone, where Go ends TLS first.
   - An `https` site is asked over HTTP/1.1, whose header has an order that Go tells
     (`TestMasqueradeOfASiteOverTLS`). Over HTTP/2 is asked only one that
     refuses it or, as one in Go does, names no protocol for it (`masquerade_dial.go`) (`TestMasqueradeOfAnHTTP2Site`), and for a line of 8 to 15 KB, which nginx

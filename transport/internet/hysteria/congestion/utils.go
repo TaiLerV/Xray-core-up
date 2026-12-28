@@ -36,8 +36,17 @@ func NormalizeBBRProfile(profile string) (string, error) {
 }
 
 func UseBBR(conn *quic.Conn, profile bbr.Profile) {
-	size := seedPacketSize(conn.InitialPacketSize(), bbr.GetInitialPacketSize(conn.RemoteAddr()))
-	conn.SetCongestionControl(&sizedSender{bbr.NewBbrSender(bbr.DefaultClock{}, size, profile), size})
+	conn.SetCongestionControl(newBBR(seedPacketSize(conn.InitialPacketSize(), bbr.GetInitialPacketSize(conn.RemoteAddr())), profile))
+}
+
+func newBBR(size quiccongestion.ByteCount, profile bbr.Profile) *sizedSender {
+	return &sizedSender{bbr.NewBbrSender(bbr.DefaultClock{}, size, profile), size}
+}
+
+func newBrutal(size quiccongestion.ByteCount, tx uint64, disableLossCompensation bool) *sizedSender {
+	sender := brutal.NewBrutalSender(tx, disableLossCompensation)
+	sender.SetMaxDatagramSize(size)
+	return &sizedSender{sender, size}
 }
 
 // sizedSender learns the size of the packets from those that arrive. quic-go tells it
@@ -71,7 +80,7 @@ func seedPacketSize(quicSize, byAddr quiccongestion.ByteCount) quiccongestion.By
 }
 
 func UseBrutal(conn *quic.Conn, tx uint64, disableLossCompensation bool) {
-	conn.SetCongestionControl(&sizedSender{brutal.NewBrutalSender(tx, disableLossCompensation), quiccongestion.InitialPacketSize})
+	conn.SetCongestionControl(newBrutal(seedPacketSize(conn.InitialPacketSize(), quiccongestion.InitialPacketSize), tx, disableLossCompensation))
 }
 
 func UseConfigured(conn *quic.Conn, congestionType, bbrProfile string) {
