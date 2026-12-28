@@ -50,11 +50,11 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
-	result := new(webSite)
+	result := &webSite{dial: siteDialer(config)}
 	if strings.EqualFold(config.Type, "string") {
 		for name, value := range config.StringHeaders {
 			if strings.EqualFold(name, "Server") {
-				result.learn(value)
+				result.learn(http.Header{"Server": {value}})
 			}
 		}
 	}
@@ -62,8 +62,10 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
+		proxy.Transport = connectionTransport{proxy.Transport}
 		proxy.ModifyResponse = func(rsp *http.Response) error {
-			result.learn(rsp.Header.Get("Server"))
+			nameConnection(rsp)
+			result.learn(rsp.Header)
 			return nil
 		}
 		siteError := proxy.ErrorHandler
@@ -92,11 +94,17 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			defer page.finish()
 			w = page
 		}
+		if proxied {
+			w.Header()["Content-Type"] = nil // the server would guess one the site did not give
+		}
 		ctx := r.Context()
 		if ctx.Value(http.ServerContextKey) == nil {
 			// ReverseProxy passes an answer the site broke off as a whole one
 			// unless it runs in a server, which it knows by this key.
 			ctx = context.WithValue(ctx, http.ServerContextKey, (*http.Server)(nil))
+		}
+		if r.ProtoMajor == 1 {
+			ctx = context.WithValue(ctx, siteConnectionKey{}, new(string))
 		}
 		r = r.Clone(ctx)
 		if r.Method != http.MethodConnect {
@@ -126,10 +134,23 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 // webSite is a masquerade that remembers which server the site says it is.
 type webSite struct {
 	http.Handler
+	dial  func(context.Context) (net.Conn, error) // nil if the site is only asked, by Handler
 	caddy atomic.Bool
 }
 
-func (s *webSite) learn(server string) { s.caddy.Store(strings.HasPrefix(server, "Caddy")) }
+// learn looks at the header of an answer. Caddy leaves its name out of what it has
+// from another server, but for Via. An answer without a name tells nothing.
+func (s *webSite) learn(header http.Header) {
+	server := header.Get("Server")
+	for _, via := range header["Via"] {
+		if strings.HasSuffix(via, " Caddy") {
+			server = "Caddy"
+		}
+	}
+	if server != "" {
+		s.caddy.Store(strings.HasPrefix(server, "Caddy"))
+	}
+}
 
 // idleTimeout returns how long a connection stays open after an answer.
 func (l *Listener) idleTimeout() time.Duration {

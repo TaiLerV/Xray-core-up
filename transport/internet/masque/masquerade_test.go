@@ -2,6 +2,7 @@ package masque
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	gotls "crypto/tls"
 	"fmt"
@@ -380,15 +381,20 @@ func TestMasqueradeLeavesTheAsteriskToTheSite(t *testing.T) {
 	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
 	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
 		t.Run(name, func(t *testing.T) {
-			proxied := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+			proxied := []string{
+				listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL}),
+				listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "/root?lang=en"}),
+			}
 			local := listenMasquerade(t, &Masquerade{Type: "string", String_: "page", StringHeaders: map[string]string{"Server": "site"}})
 			for _, method := range []string{http.MethodOptions, http.MethodGet} {
 				if name == "h3" && method != http.MethodOptions {
 					continue // quic-go refuses it as malformed
 				}
-				got := ask(t, proxied, probe{method: method, path: "*"})
-				require.Equal(t, answer{http.StatusBadRequest, "site", "text/plain; charset=utf-8", got.length, method + " *"}, got)
-				got = ask(t, local, probe{method: method, path: "*"})
+				for _, addr := range proxied {
+					got := ask(t, addr, probe{method: method, path: "*"})
+					require.Equal(t, answer{http.StatusBadRequest, "site", "text/plain; charset=utf-8", got.length, method + " *"}, got)
+				}
+				got := ask(t, local, probe{method: method, path: "*"})
 				require.Equal(t, answer{http.StatusOK, "site", "text/plain; charset=utf-8", "4", "page"}, got)
 			}
 		})
@@ -698,7 +704,7 @@ func TestMasqueradeNeverMakesUpAPage(t *testing.T) {
 	defer site.CloseClientConnections() // ends a request that a failure left there
 
 	t.Run("half-closed", func(t *testing.T) {
-		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
 		conn, err := gotls.Dial("tcp", addr, clientTLS("http/1.1"))
 		require.NoError(t, err)
 		defer conn.Close()
@@ -820,15 +826,19 @@ func TestServeHTTP1KeepsSlowVisitors(t *testing.T) {
 			defer client.Close()
 			_, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
 			require.NoError(t, err)
-			got, buf := 0, make([]byte, 10<<10)
+			got, buf := new(bytes.Buffer), make([]byte, 10<<10)
 			for err == nil {
 				var n int
 				n, err = client.Read(buf)
-				got += n
+				got.Write(buf[:n])
 				time.Sleep(time.Second)
 			}
 			require.Equal(t, io.EOF, err)
-			require.Greater(t, got, len(page))
+			rsp, err := http.ReadResponse(bufio.NewReader(got), nil)
+			require.NoError(t, err)
+			body, err := io.ReadAll(rsp.Body)
+			require.NoError(t, err)
+			require.Len(t, body, len(page))
 			// A deadline left behind would fail what crypto/tls writes on its own
 			// later, such as the answer to a key update.
 			require.False(t, conn.limited.Load())
@@ -918,7 +928,8 @@ func TestMasqueradePassesWebSockets(t *testing.T) {
 
 // A site may close a connection just as the next request goes out on it. The
 // request is sent again on a new one, whatever the visitor speaks, unless it has
-// a body.
+// a body. With xForwarded that is so over HTTP/1.1 too: without it the visitor speaks to
+// the site itself.
 func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 	l, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -948,15 +959,35 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
 	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
 		t.Run(name, func(t *testing.T) {
-			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + l.Addr().String()})
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + l.Addr().String(), UrlXForwarded: true})
 			for range 3 {
 				got := ask(t, addr, probe{method: http.MethodGet, path: "/"})
 				require.Equal(t, http.StatusOK, got.status)
 				require.Equal(t, "page", got.body)
 			}
-			// Go's client would send a GET again, and with an empty body.
-			got := ask(t, addr, probe{method: http.MethodGet, path: "/", body: "data"})
-			require.Equal(t, http.StatusBadGateway, got.status)
+			// Go's client would send a GET again, and with an empty body. The site has
+			// hung up on it, so nothing is said to the visitor either.
+			if name == "h2" {
+				peer := dialHTTP2Peer(t, addr)
+				peer.writeHeaders(1, false, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/", "content-length", "4")
+				require.NoError(t, peer.fr.WriteData(1, true, []byte("data")))
+				require.Equal(t, http2.ErrCodeInternal, peer.awaitReset(1))
+				return
+			}
+			var transport http.RoundTripper = &http.Transport{TLSClientConfig: clientTLS("http/1.1"), DisableKeepAlives: true}
+			if name == "h3" {
+				h3 := &http3.Transport{TLSClientConfig: clientTLS("h3")}
+				defer h3.Close()
+				transport = h3
+			}
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr, strings.NewReader("data"))
+			require.NoError(t, err)
+			_, err = transport.RoundTrip(r)
+			require.Error(t, err)
+			if name == "h3" {
+				var reset *http3.Error
+				require.ErrorAs(t, err, &reset)
+			}
 		})
 	}
 }
@@ -978,5 +1009,48 @@ func TestMasqueradeMakesUpNoLength(t *testing.T) {
 			require.Equal(t, http.StatusOK, got.status)
 			require.Empty(t, got.length, "%s %s", p.method, p.path)
 		}
+	}
+}
+
+// What a site says nothing about is not guessed.
+func TestMasqueradeGuessesNoType(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = nil
+		io.WriteString(w, "page")
+	}))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
+	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
+		require.Equal(t, answer{status: http.StatusOK, length: "4", body: "page"}, ask(t, addr, probe{method: http.MethodGet, path: "/"}), name)
+	}
+}
+
+// A visitor who names no host must not learn the address of the site, which Go's
+// client would name for him.
+func TestMasqueradeNamesNoInnerHost(t *testing.T) {
+	site, last := testSite(t)
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+	for name, want := range map[string]string{"site.example": "site.example", "": "localhost"} {
+		config := clientTLS("h2")
+		config.ServerName = name
+		conn, err := gotls.Dial("tcp", addr, config)
+		require.NoError(t, err)
+		defer conn.Close()
+		peer, _ := newHTTP2ClientPeerOn(t, conn)
+		peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":path", "/")
+		peer.readResponse(1)
+		require.Equal(t, want, last.Load().Host)
+
+		config.NextProtos = []string{"http/1.1"}
+		conn, err = gotls.Dial("tcp", addr, config)
+		require.NoError(t, err)
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n")
+		require.NoError(t, err)
+		_, err = io.ReadAll(conn)
+		require.NoError(t, err)
+		require.Equal(t, want, last.Load().Host)
 	}
 }

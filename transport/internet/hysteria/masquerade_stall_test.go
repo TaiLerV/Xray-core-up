@@ -1,6 +1,7 @@
 package hysteria
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -113,7 +115,12 @@ func TestMasqueradeLetsGoOfStalledVisitors(t *testing.T) {
 		site   func(w http.ResponseWriter, r *http.Request)
 	}{
 		{"upload", "REPORT", "a", func(_ http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) }},
-		{"answer", http.MethodGet, "", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, long) }},
+		{"answer", http.MethodGet, "", func(w http.ResponseWriter, _ *http.Request) {
+			// Without a length ReverseProxy flushes from a timer, which waits for a
+			// mutex beside the stalled write and keeps the clock of the bubble still.
+			w.Header().Set("Content-Length", strconv.Itoa(len(long)))
+			io.WriteString(w, long)
+		}},
 		{"answer of a site that says nothing more", http.MethodGet, "", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Pad", long[:30000])
 			http.NewResponseController(w).Flush()
@@ -143,7 +150,7 @@ func TestMasqueradeLetsGoOfStalledVisitors(t *testing.T) {
 				if took := time.Since(start); tt.name != "answer" && tt.name != "trailers" && (took < limit || took > limit+10*time.Second) {
 					t.Errorf("the site was let go after %v", took)
 				}
-				time.Sleep(2 * limit)
+				time.Sleep(limit + 10*time.Second) // what the server itself still writes has the same time
 				if err := stream.SetReadDeadline(time.Now().Add(limit)); err != nil {
 					t.Fatal(err)
 				}
@@ -173,7 +180,7 @@ func siteOverPipe(t *testing.T, site http.Handler) http.Handler {
 		t.Fatal(err)
 	}
 	proxy := handler.(*httputil.ReverseProxy)
-	proxy.Transport = siteTransport{&http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) {
+	proxy.Transport = siteTransport{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		go http.Serve(&onePipe{conn: server}, site)
 		return client, nil
@@ -241,4 +248,29 @@ func TestMasqueradeWaitsForSlowVisitorsAndUsers(t *testing.T) {
 			}
 		}
 	})
+}
+
+// What a site says with a status below 100 is no answer, and not a 200 either.
+func TestMasqueradeRefusesAStatusThatIsNone(t *testing.T) {
+	site, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer site.Close()
+	go func() {
+		conn, err := site.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+			io.WriteString(conn, "HTTP/1.1 099 No\r\nContent-Length: 4\r\n\r\npage")
+		}
+	}()
+	rsp, err := dialMasquerade(t, "http://"+site.Addr().String()).RoundTrip(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
+	var reset *http3.Error
+	if !errors.As(err, &reset) {
+		t.Errorf("got %v and %v, want a reset", rsp, err)
+	}
 }

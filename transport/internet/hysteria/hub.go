@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	gotls "crypto/tls"
+	goerrors "errors"
+	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -142,6 +144,15 @@ func passOnBrokenAnswers(proxy *httputil.ReverseProxy) http.Handler {
 func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.AuthHTTP(w, r) {
 		return
+	}
+	if r.Body != nil {
+		// ReverseProxy closes it when the site has answered, which tells the visitor
+		// H3_REQUEST_CANCELLED. The server says H3_NO_ERROR, as web servers do.
+		r = r.WithContext(r.Context())
+		r.Body = io.NopCloser(r.Body)
+	}
+	if strings.EqualFold(h.config.MasqType, "proxy") {
+		w.Header()["Content-Type"] = nil // the server would guess one the site did not give
 	}
 	h.masqHandler.ServeHTTP(w, r)
 }
@@ -367,17 +378,23 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 	case "", "404":
 		masqHandler = http.NotFoundHandler()
 	case "file":
+		if config.MasqFile == "" { // would be the directory Xray runs in
+			return nil, errors.New("the file masquerade has no directory")
+		}
 		masqHandler = rejectConnect(http.FileServer(http.Dir(config.MasqFile)))
 	case "proxy":
 		u, err := url.Parse(config.MasqUrl)
 		if err != nil {
 			return nil, err
 		}
-		transport := http.DefaultTransport.(*http.Transport)
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DisableCompression = true // or it asks for gzip when the visitor does not
+		// An HTTP/2 site sends as much ahead of a visitor who reads slowly, and he may
+		// open a thousand streams. Go would take 4 MiB for each.
+		transport.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: masqueradeProxyReceiveBuffer}
 		switch u.Scheme {
 		case "http", "https":
 			if config.MasqUrlInsecure {
-				transport = transport.Clone()
 				if transport.TLSClientConfig == nil {
 					transport.TLSClientConfig = &gotls.Config{}
 				} else {
@@ -392,7 +409,6 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 			path := u.Path
 			u = &url.URL{Scheme: "http", Host: "localhost"}
 			dialer := &net.Dialer{Timeout: 30 * time.Second}
-			transport = transport.Clone()
 			transport.Proxy = nil
 			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return dialer.DialContext(ctx, "unix", path)
@@ -402,23 +418,47 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 		default:
 			return nil, errors.New("unknown masquerade proxy scheme")
 		}
+		var own *http.Transport
+		if u.Scheme == "https" {
+			own = transport.Clone()
+			own.Protocols = new(http.Protocols)
+			own.Protocols.SetHTTP1(true)
+			own.TLSNextProto = nil // the clone of one that has been set up for HTTP/2
+			if own.TLSClientConfig != nil {
+				own.TLSClientConfig.NextProtos = nil
+			}
+		}
 		masqHandler = &httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.Out.URL.RawQuery = pr.In.URL.RawQuery // without what Go cannot parse until here
 				pr.SetURL(u)
 				if pr.In.URL.Path == "*" { // of the server as a whole, which SetURL makes "/*"
-					pr.Out.URL.Path, pr.Out.URL.RawPath = "*", ""
+					pr.Out.URL.Path, pr.Out.URL.RawPath, pr.Out.URL.RawQuery = "*", "", pr.In.URL.RawQuery
 				}
+				keepPath(pr, u, transport.Proxy)
 				if !config.MasqUrlRewriteHost {
 					pr.Out.Host = pr.In.Host
+					if pr.Out.Host == "" { // or Go names the site's own address
+						pr.Out.Host = "localhost"
+						if pr.In.TLS != nil && pr.In.TLS.ServerName != "" {
+							pr.Out.Host = pr.In.TLS.ServerName
+						}
+					}
 				}
 				if config.MasqUrlXForwarded {
 					pr.SetXForwarded()
 				}
 			},
-			Transport:  siteTransport{transport},
+			Transport:  siteTransport{Transport: transport, own: own},
 			BufferPool: newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				if goerrors.Is(err, errVisitorBody) {
+					panic(http.ErrAbortHandler) // the site did not fail
+				}
 				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")
+				if hungUp(err) {
+					panic(http.ErrAbortHandler)
+				}
 				w.WriteHeader(http.StatusBadGateway)
 			},
 		}
@@ -480,6 +520,7 @@ func validateUnixMasqueradeURL(u *url.URL) error {
 
 const (
 	masqueradeProxyBufferSize          = 32 * 1024
+	masqueradeProxyReceiveBuffer       = 128 * 1024
 	masqueradeProxyMaxIdleConnections  = 100
 	masqueradeProxyMaxIdleConnsPerHost = 32
 )
