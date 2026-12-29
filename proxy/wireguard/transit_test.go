@@ -13,7 +13,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/utils"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/device"
 )
@@ -36,11 +41,11 @@ func TestTransitWaitsForRoom(t *testing.T) {
 			require.Zero(t, took())
 		}
 		// one leaves, one has room
-		time.AfterFunc(time.Millisecond, func() {
+		time.AfterFunc(transitPatience/2, func() {
 			transit.sending.Add(1)
 			transit.leave(1)
 		})
-		require.Equal(t, time.Millisecond, took())
+		require.Equal(t, transitPatience/2, took())
 		// what the socket takes long for is still inside
 		transit.sending.Add(1)
 		time.AfterFunc(time.Second, func() { transit.leave(3) })
@@ -62,6 +67,37 @@ func TestTransitWaitsForRoom(t *testing.T) {
 		time.AfterFunc(time.Second, func() { close(closed) })
 		require.False(t, transit.enter(closed))
 	})
+}
+
+// Start of a server can be called again after it has failed. The device of the first time still reads then
+func TestTransitStaysTheSame(t *testing.T) {
+	tun, _, err := CreateNetTUN(t.Context(), []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil, 1280, nil)
+	require.NoError(t, err)
+	var first, second bind
+	connectTransit(tun, &first)
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		tun.Read([][]byte{make([]byte, 1280)}, []int{0}, 0)
+	}()
+	connectTransit(tun, &second)
+	require.NoError(t, tun.Close())
+	<-read
+	require.NotNil(t, first.transit)
+	require.Same(t, first.transit, second.transit)
+}
+
+// The devices of both sides have the limit. TestRemovedOutboundClosesTUNOnce checks the client
+func TestServerLimitsTransit(t *testing.T) {
+	dev, _, err := CreateNetTUN(t.Context(), []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil, 1280, nil)
+	require.NoError(t, err)
+	s := &Server{
+		ctx: t.Context(), tun: dev, src: xnet.UDPDestination(xnet.LocalHostIP, 0), conf: &DeviceConfig{SecretKey: newTestWireGuardKey(t)},
+		streamSettings: &internet.MemoryStreamConfig{}, users: &utils.TypedSyncMap[[32]byte, *protocol.MemoryUser]{}, presence: newWireGuardPresence(),
+	}
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	require.NoError(t, s.Start())
+	require.NotNil(t, dev.(*netTun).transit)
 }
 
 // gatedConn is a socket that takes nothing while gate is locked
@@ -113,18 +149,17 @@ func TestDeviceHoldsFewPackets(t *testing.T) {
 		require.NoError(t, e.wg.Up())
 	}
 	from := &ends[0]
-	arrived := func() int {
+	packet := udpPacket(netip.AddrPortFrom(addrs[0], 1), netip.AddrPortFrom(addrs[1], 2), make([]byte, 1000))
+	require.NoError(t, from.dev.WritePacket(packet, nil))
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
 		state, err := ends[1].wg.IpcGet()
 		require.NoError(t, err)
 		_, rx, _ := strings.Cut(state, "rx_bytes=")
 		rx, _, _ = strings.Cut(rx, "\n")
 		n, err := strconv.Atoi(rx)
 		require.NoError(t, err)
-		return n
-	}
-	packet := udpPacket(netip.AddrPortFrom(addrs[0], 1), netip.AddrPortFrom(addrs[1], 2), make([]byte, 1000))
-	require.NoError(t, from.dev.WritePacket(packet, nil))
-	require.Eventually(t, func() bool { return arrived() > 1000 }, 10*time.Second, time.Millisecond, "no handshake")
+		require.Greater(t, n, 1000)
+	}, 10*time.Second, time.Millisecond, "no handshake")
 
 	from.conn.gate <- struct{}{}
 	before := from.conn.sent.Load()
@@ -136,7 +171,7 @@ func TestDeviceHoldsFewPackets(t *testing.T) {
 	waiting := func() int { return len(from.dev.packets) }
 	require.Eventually(t, func() bool { return from.dev.transit.inside.Load() == transitMost }, 10*time.Second, time.Millisecond)
 	// the handshake left as well, and a packet that the device makes itself can have, though they were not of the stack
-	require.Never(t, func() bool { return waiting() < packets-transitMost-2 }, 20*transitPatience, time.Millisecond, "the device has taken more")
+	require.Never(t, func() bool { return waiting() < packets-transitMost-2 }, 100*time.Millisecond, time.Millisecond, "the device has taken more")
 	open()
 	require.Eventually(t, func() bool { return from.conn.sent.Load() >= before+packets }, 10*time.Second, time.Millisecond, "not all were sent")
 	require.Eventually(t, func() bool { return from.dev.transit.inside.Load() <= 1 }, 10*time.Second, time.Millisecond)
