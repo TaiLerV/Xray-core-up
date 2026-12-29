@@ -1941,10 +1941,12 @@ guard it.
   about its size. A packet that the device drops, as for a peer that is gone, is
   not known to have left, so when nothing has for 1 ms and nothing is being sent
   all count as gone, also when some are still inside. So it can hold more for a
-  while. Those
-  for a peer without a handshake wait in the device, up to 128 for each. The
-  packets are the same and in the same order. Covered by
-  `TestTransitWaitsForRoom` and `TestDeviceHoldsFewPackets`.
+  while. Under load others leave all the time, so after every 16384 packets the
+  next one waits until nothing is counted, or for that 1 ms: otherwise those that
+  were dropped would take more and more of the 128. Those for a peer without a
+  handshake wait in the device, up to 128 for each. The packets are the same and
+  in the same order. Covered by `TestTransitWaitsForRoom`,
+  `TestTransitForgetsDroppedPackets` and `TestDeviceHoldsFewPackets`.
 - The MASQUE inbound asks a client over HTTP/3 at first for TCP segments that
   come in packets of 1152 bytes at most (`firstPacketSize` in
   `proxy/masque/server.go`), where upstream asks for what fits its `mtu`, 1280
