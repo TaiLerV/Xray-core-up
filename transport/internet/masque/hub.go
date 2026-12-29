@@ -172,7 +172,10 @@ func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config
 			ctx = context.WithValue(ctx, tunnelCongestionKey{}, sync.OnceFunc(func() {
 				useCongestion(conn, quicParams)
 			}))
-			ctx = context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
+			ctx = context.WithValue(ctx, connAddrsKey{}, connAddrs{
+				local: conn.LocalAddr(), remote: conn.RemoteAddr(),
+				roundTrip: func() time.Duration { return conn.ConnectionStats().SmoothedRTT },
+			})
 			if l.masquerade != nil {
 				idle := newVisitorIdle(func(bool) time.Duration { return l.idleTimeout() }, func() { conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), l.idleReason()) })
 				context.AfterFunc(conn.Context(), idle.stop)
@@ -346,6 +349,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		masquerade:   l.masquerade,
 		local:        addrs.local,
 		remote:       addrs.remote,
+		roundTrip:    addrs.roundTrip,
 		done:         make(chan struct{}),
 	}
 	connCtx, cancel := xctx.ContextWithParents(l.ctx, r.Context())
@@ -385,6 +389,7 @@ type ServerConn struct {
 	masquerade   http.Handler
 	local        net.Addr
 	remote       net.Addr
+	roundTrip    func() time.Duration
 	answer       sync.Once
 	aborted      bool // the masquerade gave up its answer; set within answer
 	mu           sync.Mutex
@@ -395,6 +400,14 @@ type ServerConn struct {
 
 func (c *ServerConn) Request() *http.Request {
 	return c.request
+}
+
+// RoundTrip returns how long a round trip to the client takes, 0 if that is not known as over HTTP/2
+func (c *ServerConn) RoundTrip() time.Duration {
+	if c.roundTrip == nil {
+		return 0
+	}
+	return c.roundTrip()
 }
 
 func (c *ServerConn) Accept() (*connectip.Conn, error) {

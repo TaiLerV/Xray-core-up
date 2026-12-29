@@ -51,6 +51,8 @@ type tunnelCongestionKey struct{}
 type connAddrs struct {
 	local  net.Addr
 	remote net.Addr
+	// roundTrip is how long a round trip to the client takes, nil over HTTP/2
+	roundTrip func() time.Duration
 }
 
 type http2ServerConn struct {
