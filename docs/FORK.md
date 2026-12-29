@@ -1870,7 +1870,8 @@ guard it.
     the retransmission timer runs as well, which gives up as before;
   - a loss counts when it is sent again. What was sent before a retransmission
     timeout does not count when it is sent again for the first time after it, as
-    that says nothing about the path of now. The window of before is not
+    that says nothing about the path of now, nor what was sent before an ICMP
+    message that a packet was too large. The window of before is not
     restored after a loss or a timeout, only after the round trip was looked
     for;
   - what is lost while the round trips have been long for a while, for as long as
@@ -1943,12 +1944,14 @@ guard it.
   about its size. A packet that the device drops, as for a peer that is gone, is
   not known to have left, so when nothing has for 1 ms and nothing is being sent
   all count as gone, also when some are still inside. So it can hold more for a
-  while. Under load others leave all the time, so after every 16384 packets the
-  next one waits until nothing is counted, or for that 1 ms: otherwise those that
-  were dropped would take more and more of the 128. Those for a peer without a
+  while. Under load others leave all the time, so when there is no room for the
+  first time after 16384 packets, the next one waits until nothing is counted or
+  nothing has left for that 1 ms: otherwise those that were dropped would take
+  more and more of the 128. Those for a peer without a
   handshake wait in the device, up to 128 for each. The packets are the same and
   in the same order. Covered by `TestTransitWaitsForRoom`,
-  `TestTransitForgetsDroppedPackets` and `TestDeviceHoldsFewPackets`.
+  `TestTransitForgetsDroppedPackets`, `TestTransitWithTwoReaders` and
+  `TestDeviceHoldsFewPackets`.
 - The MASQUE inbound asks a client over HTTP/3 at first for TCP segments that
   come in packets of 1152 bytes at most (`firstPacketSize` in
   `proxy/masque/server.go`), where upstream asks for what fits its `mtu`, 1280
