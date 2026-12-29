@@ -1877,14 +1877,15 @@ guard it.
     without a queue. Two more conditions are for paths that lose some at any time
     and whose round trips vary. When eight segments or more fit the path, twice the
     part of what comes has to be lost with a full queue as without one, unless less
-    than one is left of the losses without one: all of that is halved each time more
-    was tried. And when 256 or more fit and fewer than 400 came without a queue,
+    than one is left of the losses without one: all of that is halved each time
+    less is sent after more was tried, or after startup. And when 256 or more fit and fewer than 400 came without a queue,
     which is little to compare with, more than 0.5% has to be lost, by more than
     chance. The bound ends when nobody else is there, or when the round trips are
     longer than with the full queue by a quarter, 3 ms at least, as it has become
     longer;
-  - startup sends no faster than what arrives while the round trips are longer
-    than the shortest of the data before, and goes on when they are not anymore.
+  - startup sends no faster than what arrives, or than four segments in 100 ms or
+    a round trip if that is more, while the round trips are longer than the
+    shortest of the data before, and goes on when they are not anymore.
     When they still are after four rounds it takes that for the round trip of the
     path and tries 1.5 times the rate, as HTTP/2 around a tunnel starts slowly
     itself. As data can take longer than the SYN, twice what fits its own round trip
@@ -1913,10 +1914,11 @@ guard it.
   sizes and times (120 page loads per kind, 12 sites, 10 to 80 ms, up to 0.3%
   lost, 30 to 300 Mbit/s, folds by site) told the tunnel from pages of nginx
   with an AUC of 1.00 both before and after. Before and after are told from each
-  other with 0.78 to 0.92 over HTTP/3 and 0.97 to 1.00 over HTTP/2, where two
-  series of the same build have 0.48 to 0.52. nDPI 6.0 gives the same protocol, risks and JA4
-  for both. So over this sample the tunnel was as easy to find before as after.
-  That says nothing of single flows, nor of other sites, paths and classifiers.
+  other with 0.78 to 0.87 over HTTP/3 and 0.97 to 1.00 over HTTP/2, where two
+  series of the same build have 0.45 to 0.56. nDPI 6.0 gives the same protocol,
+  risks and JA4 for both. So over this sample the tunnel was as easy to find
+  before as after. That says nothing of single flows, nor of other sites, paths
+  and classifiers.
   Covered by the `TestBBR*` tests in `proxy/tun/tcp_bbr_test.go`, which play a
   path in the virtual time of `synctest`: random loss, reordering, short
   queues, queues of others, a path that becomes slower or faster or is gone for
