@@ -74,9 +74,9 @@ const (
 	bbrShareFew  = 8
 	// bbrShareLoss is how much of what comes has to be lost with the queue full, more than by chance, when too little came
 	// without one to compare with: round trips that vary can be long all the time. With less than bbrShareMany segments on
-	// the way, a share is not much less than what fits it when that little is lost at random
+	// the way that is not asked for, as connections that share one lose less than that of it with a full queue
 	bbrShareLoss = 0.005
-	bbrShareMany = 64
+	bbrShareMany = 256
 	// bbrQueue is how much longer a round trip has to become for that to be a queue
 	bbrQueue = 3 * time.Millisecond
 	// bbrUnder is how much of what is thought to arrive has to, or the way has become slower after bbrUnderRounds
@@ -715,7 +715,9 @@ func (b *bbr) window(c *tcpConn, news uint32) {
 		if gain = bbrStartupGain; b.queueGrows() {
 			gain = bbrCwnd
 		}
-		fits = b.takes() * max(b.rtt, b.low).Seconds()
+		// the SYN can have been faster than data is, or data has waited in a queue of others from the start. So the round
+		// trip of data counts, but does not take the queue as well
+		fits = max(fits, bbrCwnd/gain*b.takes()*b.low.Seconds())
 	}
 	// when others keep a long queue on the way full, no round trip is as short as the shortest was, and what fits the way
 	// is only a part of what has to be on it. That is not sent faster, so the queue does not grow by it
