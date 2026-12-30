@@ -13,11 +13,17 @@ import (
 const (
 	luaContextType    = "xray.router.Context"
 	luaAttributesType = "xray.router.Attributes"
+	luaBalancersKey   = "xray.router.balancers"
 )
 
 // RegisterLua makes xray.router available to routing scripts.
 func (r *Router) RegisterLua(L *lua.LState) {
 	registerLuaContext(L)
+
+	// The balancers of the decision that the state makes (pinBalancers).
+	balancers := L.NewUserData()
+	balancers.Value = r.balancers.Load()
+	L.SetField(L.Get(lua.RegistryIndex), luaBalancersKey, balancers)
 
 	L.PreloadModule("xray.router", func(L *lua.LState) int {
 		module := L.CreateTable(0, 7)
@@ -34,7 +40,7 @@ func (r *Router) RegisterLua(L *lua.LState) {
 				L.ArgError(1, "balancer tag must be a string")
 				return 0
 			}
-			balancer, found := (*r.balancers.Load())[string(tag)]
+			balancer, found := (*balancers.Value.(*map[string]*Balancer))[string(tag)]
 			if !found {
 				xlua.PushNil(L)
 				xlua.PushError(L, errors.New("balancer ", tag, " not found"))
@@ -58,6 +64,12 @@ func (r *Router) RegisterLua(L *lua.LState) {
 		L.Push(module)
 		return 1
 	})
+}
+
+// pinBalancers gives the script the current balancers for one decision, so that
+// a reload in between does not mix its picks.
+func (r *Router) pinBalancers(L *lua.LState) {
+	L.GetField(L.Get(lua.RegistryIndex), luaBalancersKey).(*lua.LUserData).Value = r.balancers.Load()
 }
 
 func registerLuaContext(L *lua.LState) {
@@ -104,6 +116,18 @@ func checkLuaContext(L *lua.LState) *Context {
 		L.ArgError(1, "routing context expected")
 	}
 	return ctx
+}
+
+// newScriptContext returns the context that a script gets. It has the target of
+// the decision for good: the outbound writes the address that it dials into the
+// connection's, and a script may keep the context (docs/FORK.md).
+func newScriptContext(ctx *Context) *Context {
+	if ctx.outbound == nil {
+		return ctx
+	}
+	own, outbound := *ctx, *ctx.outbound
+	own.outbound = &outbound
+	return &own
 }
 
 // callLuaRoute runs HandleRoute and leaves (outboundTag, ruleTag, err) on the stack.
