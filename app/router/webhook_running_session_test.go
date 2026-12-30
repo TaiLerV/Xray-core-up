@@ -7,8 +7,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	routing_session "github.com/xtls/xray-core/app/router/session"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 )
@@ -28,11 +26,10 @@ func TestWebhookTellsOfASessionOnce(t *testing.T) {
 	}}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	view := routing_session.Context{Ctx: context.Background(), Outbound: &session.Outbound{Target: net.UDPDestination(net.ParseAddress("192.0.2.1"), 53)}}
-	running := view
-	running.Running = true // asks where one more destination of a session is to go
-	for _, ctx := range []routing.Context{&view, &running} {
-		if _, err := router.PickRoute(ctx); err != nil {
+	view := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.1"), 53)}})
+	// The second asks where one more destination of a session is to go.
+	for _, ctx := range []context.Context{view, ContextWithRunningSession(view)} {
+		if _, err := router.PickRoute(ContextFromSession(ctx)); err != nil {
 			t.Fatal(err)
 		}
 		if tag, _, err := router.PickRouteTag(ctx); err != nil || tag != "block" {

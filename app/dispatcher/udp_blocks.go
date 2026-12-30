@@ -6,8 +6,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/outbound"
-	routing_session "github.com/xtls/xray-core/app/router/session"
-	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -56,7 +55,7 @@ type udpBlockReader struct {
 	buf.Reader
 	ctx   context.Context
 	d     *DefaultDispatcher
-	route routing_session.Context // asks for one more destination of the session
+	route context.Context // asks for one more destination of the session
 
 	first udpTarget // the route of the session is that of this one
 	// asked and sent are the hosts of the first datagram as the client named it
@@ -80,7 +79,7 @@ func (d *DefaultDispatcher) blockUDPTargets(ctx context.Context, reader buf.Read
 		Reader: reader,
 		ctx:    ctx,
 		d:      d,
-		route:  routing_session.Context{Ctx: ctx, Inbound: session.InboundFromContext(ctx), Content: &sniffed, Running: true},
+		route:  router.ContextWithRunningSession(session.ContextWithContent(ctx, &sniffed)),
 		first:  first,
 		asked:  udpTargetOf(ob.OriginalTarget),
 		sent:   first,
@@ -165,8 +164,8 @@ func (r *udpBlockReader) pass(target udpTarget) bool {
 // blocked reports whether the rules send a session to destination to an
 // outbound that drops everything, or to none that exists.
 func (r *udpBlockReader) blocked(destination net.Destination) bool {
-	r.route.Outbound = &session.Outbound{OriginalTarget: destination, Target: destination}
-	tag, rule, err := r.d.pickRouteTag(&r.route)
+	route := session.ContextWithOutbounds(r.route, []*session.Outbound{{OriginalTarget: destination, Target: destination}})
+	tag, rule, err := r.d.pickRouteTag(route)
 	if r.ctx.Err() != nil {
 		return true // the session is over, and a lookup that it ended told the rules nothing
 	}
@@ -193,7 +192,7 @@ func blocksAll(handler outbound.Handler) bool {
 }
 
 // pickRouteTag asks the router, which must not be nil, for an outbound.
-func (d *DefaultDispatcher) pickRouteTag(ctx routing.Context) (outTag, ruleTag string, err error) {
+func (d *DefaultDispatcher) pickRouteTag(ctx context.Context) (outTag, ruleTag string, err error) {
 	picker := d.routePicker
 	if picker == nil {
 		picker, _ = d.router.(routeTagPicker)
@@ -201,9 +200,9 @@ func (d *DefaultDispatcher) pickRouteTag(ctx routing.Context) (outTag, ruleTag s
 	if picker != nil {
 		return picker.PickRouteTag(ctx)
 	}
-	route, err := d.router.PickRoute(ctx)
+	route, err := d.router.PickRoute(router.ContextFromSession(ctx))
 	if err != nil {
 		return "", "", err
 	}
-	return route.GetOutboundTag(), route.GetRuleTag(), nil
+	return route.OutboundTag, route.RuleTag, nil
 }

@@ -410,8 +410,9 @@ guard it.
   What changes without the tag:
   - The first SETTINGS frame of H2MUX's client, when it leaves the frame
     size at its default, advertises `MAX_FRAME_SIZE` 1048576 instead of
-    16384. The clients on `common/http2` send Chromium's SETTINGS since
-    0d9a2f51, without `MAX_FRAME_SIZE` (next entry). The HTTP/2 peer sees it,
+    16384. The clients on `common/http2` send the SETTINGS of the browser
+    their TLS fingerprint is of (next entry), Chromium's without
+    `MAX_FRAME_SIZE`. The HTTP/2 peer sees it,
     a TLS terminator such as a CDN for XHTTP, even under a uTLS handshake;
     an observer outside the encryption does not. It is what upstream's
     builds send.
@@ -509,20 +510,22 @@ guard it.
   needed for negotiation and closes transport sockets with the client.
   Explicit HTTP/1.1 packet uploads use `pooledUploadConn` directly.
   A receive window set in `h2Flow` overrides the client's `h2Params`
-  (`clientHTTP2Config`), as on the server. Since 0d9a2f51 the client imitates
-  Chromium, as upstream's does: its SETTINGS are Chromium's, in Chromium's
-  order (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`
+  (`clientHTTP2Config`), as on the server. The client imitates the browser
+  its uTLS fingerprint is of, as upstream's does (0d9a2f51, 9ace5d9c):
+  Firefox, Safari or, for every other one, Chromium. Chromium's SETTINGS are sent in
+  its order (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`
   6 MiB, `MAX_HEADER_LIST_SIZE` 256 KiB, no `MAX_FRAME_SIZE`), the first
   connection WINDOW_UPDATE raises 65535 to 15 MiB, and requests carry
   Chromium's priority and header order. Before, the client sent Go's
-  defaults and a 1 GiB window. Upstream applies it whatever the uTLS
-  fingerprint, so a Firefox or Safari handshake comes with Chromium's
-  HTTP/2, as it came with Go's before. A configured connection window
+  defaults and a 1 GiB window. With a Firefox or Safari fingerprint the
+  User-Agent and its headers are that browser's too, unless the config has a
+  User-Agent. A configured connection window
   also specifies the total. Explicit
   `h2Params` can now change SETTINGS, including `MAX_FRAME_SIZE`. The
   HTTP/2 peer, such as a terminating CDN, sees these frames inside TLS.
   Covered by `TestHTTP2ClientPrefaceSettings`,
-  `TestH2TransportGrantsWindows` and the XHTTP process gates.
+  `TestH2TransportGrantsWindows`, `TestBrowserOfFingerprint` and the XHTTP
+  process gates.
 - Keep the following changes to upstream's copy of x/net in
   `common/http2/transport.go` when syncing XHTTP. Reader cleanup stops the
   idle timer under the connection lock. The last writer cannot restart it
@@ -544,22 +547,27 @@ guard it.
   does; x/net v0.65.0 leaves it open with no idle timer
   (`TestRejectedReservationClosesConnThatMustNotBeReused`).
 - `common/http2`'s `Transport.CreditAsRead` (and `ClientConfig`'s) is the
-  fork's: with it a Chromium transport gives its stream windows back as it
-  reads, as Go does, instead of holding them to half; the connection's stays
-  held as Chromium's. The XHTTP client sets it
+  fork's: with it a transport gives its stream windows back as it reads, as
+  Go does, whatever browser it imitates, instead of once half of one is read
+  as Chromium does or a third as Firefox; the connection's stays held as the
+  browser's. The XHTTP client sets it
   under its h2Flow governor, which shows the server windows of its own and
-  hands on only the credit the stack returns: held to half of Chromium's
-  6 MiB, that credit never came for the 65535 bytes the governor showed, and
+  hands on only the credit the stack returns: held until half of Chromium's
+  6 MiB is read, that credit never came for the 65535 bytes the governor showed, and
   every download from a stock server stopped there. On the wire a governed
-  client credits a stream for each piece it reads, as it did before the
-  sync; without h2Flow the XHTTP client credits at half its window, some 30
-  writes in a 64 MiB download where the governed one makes some 8200, so an
+  client credits a stream as it is read, as it
+  did before the sync; without h2Flow the XHTTP client credits as its browser
+  does. With Chromium's fingerprint and reads of 8 KiB that is some 30 writes
+  in a 64 MiB download where the governed one makes some 8200, so an
   observer of record sizes can tell the two apart. Without a confirmed floor the
   client governor keeps a download where the stack itself would, at the
-  stack's own stream window (Chromium's 6 MiB) where Go's 4 MiB held it
-  before (`unconfirmedDown`). Covered by
+  stack's own stream window (Chromium's 6 MiB, Firefox's 12 MiB, most of
+  which it gives each stream in a WINDOW_UPDATE as it opens it) where Go's
+  4 MiB held it before (`unconfirmedDown`). Covered by
   `TestGovernedXHTTPClientDownloadsFromAStockServer` (the real dialer
-  against a stock TLS server) and `TestFlowClientKeepsThroughput`. Keep both
+  against a stock TLS server) and `TestFlowClientKeepsThroughput`,
+  and by `TestFlowKeepsThroughputOfEveryBrowser` for Firefox's and Safari's
+  stacks, the server's governor included. Keep both
   when syncing `common/http2` or the XHTTP dialer.
 - In packet-up and stream-up an XHTTP server can poke an
   idle downlink with a Mux.Cool KeepAlive (`xhttpSettings.muxKeepAliveSecs`
@@ -1704,24 +1712,28 @@ guard it.
   (`common/protocol/tls/sniff_records_test.go`) and
   `TestSniffStopsCachingOnceTheSnifferSeesNoMore`
   (`app/dispatcher/sniff_cache_bound_test.go`).
-- The routing view of a TCP connection from an inbound worker is the fork's
-  per-connection context (`session.ContextWithConnection`), not upstream's
-  `routing/session.Context`. Both expose `GetOriginalTarget`, and the
-  `process` rule and the script's process lookup read the original target
-  through it; upstream's 43b357a1 asserts `routing/session.Context`, which
-  gave the finder no destination here
-  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView` and
-  `TestProcessRuleSeesTheOriginalTargetOfEveryRoutingView`,
-  `app/router/process_original_target_test.go`).
-  The rule webhook reads the inbound name, user level and original and
-  route targets from either view too: the connection view is also the
-  connection's context, so the event takes them from its inbound and
-  outbound, where upstream's assertion left them out
-  (`TestWebhookEventCarriesSessionFieldsOnEveryRoutingView`,
-  `app/router/webhook_routing_view_test.go`).
-- The dispatcher routes through `Router.PickRouteTag`, the fork's
-  allocation-free picker, not `PickRoute`. A routing `script` (upstream
-  XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
+- The inbound workers keep the session of a TCP connection in the fork's
+  per-connection context (`session.ContextWithConnection`), one allocation
+  for the inbound, outbound and content. Routing reads it through upstream's
+  `router.ContextFromSession` (567dbc26) as it does a session apart in the
+  context, so the `process` rule, a script's process lookup and the rule
+  webhook have the original target, the inbound name and the user level of
+  both (`TestProcessLookupSeesTheOriginalTargetOfEverySession` and
+  `TestProcessRuleSeesTheOriginalTargetOfEverySession`,
+  `app/router/process_original_target_test.go`;
+  `TestWebhookEventCarriesSessionFieldsOnEverySession`,
+  `app/router/webhook_session_test.go`). The IP rules compare the one
+  address of an endpoint without a slice (`Context.directIP`), which the
+  slice of upstream's `GetSourceIPs` and its siblings allocates
+  (`TestDirectIPIsTheOneOfTheEndpoint`).
+- The dispatcher routes through `Router.PickRouteTag`, the fork's picker, not
+  `PickRoute`. It takes the connection's context and fills a `router.Context`
+  it reuses, with the target's lookup in it, so a decision by rules allocates
+  nothing once that context exists (a lookup, a webhook event, a rule of
+  attributes and a target domain in capitals do);
+  a script, which could keep its context, gets one of its own
+  (`TestPickRouteTagDecidesAsPickRoute`, `TestRouterScriptKeepsItsContext`).
+  A routing `script` (upstream XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
   true while a script is loaded because a script can read HTTP attributes.
   Mirror any new hook upstream adds to `PickRoute` in `PickRouteTag`. Covered
   by `app/router/script_fastpath_test.go` and upstream's
@@ -2231,17 +2243,18 @@ guard it.
   account that `Process` derives its own from; the fork keeps its tracker for
   VLESS, Trojan and VMess, which also closes the connection itself, and does
   not wire upstream's context there (the VLESS validator is the fork's and
-  sets none). Shadowsocks, Shadowsocks 2022, Hysteria, WireGuard and MASQUE
+  sets none). Shadowsocks, Shadowsocks 2022, WireGuard and MASQUE
   take upstream's: their connections end with the context. Hysteria
-  authenticates once per QUIC connection, so the fork also closes that
-  connection when its user's context ends, with application error 0x107
+  authenticates once per QUIC connection, so the server closes that
+  connection when its user's context ends, and every stream and UDP session
+  ends with it. Upstream does so too since e57ca61c, with 0x100
+  (H3_NO_ERROR); the fork closes with application error 0x107
   (H3_EXCESSIVE_LOAD), the code apernet/hysteria closes a kicked client
   with (`transport/internet/hysteria/hub.go`). The CONNECTION_CLOSE frame
   travels in encrypted 1-RTT packets: a passive observer sees no code, only
   the client that held the user's auth does. A stream or UDP session opened
-  between the removal and that close is dispatched as upstream's are, under
-  the user's context, which is already done. Upstream's left the connection
-  open and served every new stream
+  between the removal and that close is dispatched, as upstream's is, and
+  ends with the connection
   (`TestRemoveUserClosesTheUsersQUICConnection`,
   `proxy/hysteria/remove_user_quic_test.go`). A Shadowsocks UDP session
   checks its user's context at each packet and ends at the first one after
@@ -2818,8 +2831,12 @@ guard it.
 - Data read for a link and left unread returns to the buffer pool when the
   link ends early; upstream leaves it to the garbage collector.
   `buf.TimeoutWrapperReader` abandons a read its timeout left pending on
-  `Interrupt` too, so the sniff cache's and the outbound handler's
-  `common.Interrupt` reach it, without interrupting the inbound's reader;
+  `Interrupt` and `Close` too, so the sniff cache's and the outbound handler's
+  `common.Interrupt` reach it, and then ends the wrapped reader, as upstream
+  does (XTLS/Xray-core#7787): the fork did not before, and a `DropUDP` that had
+  timed out or was canceled still waited for the next packet of a WireGuard,
+  MASQUE or TUN flow
+  (`TestDropUDPEndsAFlowUnderTimeoutWrappers`, `proxy/drop_test.go`).
   `Abandon` may run while another goroutine reads, and every read after it,
   also one already waiting on the pending read, ends with an error instead
   of skipping the abandoned batch (`TestSniffCacheInterruptAbandonsAPendingRead`,
@@ -3077,7 +3094,9 @@ guard it.
   Drive only, so only Drive goes without it: its HTTP/3 connections have
   quic-go's own ClientHello, transport parameters and 4-byte connection ID,
   and an observer can tell them from a browser's. HTTP/2, the default, is not
-  affected. Covered by
+  affected. With HTTP/3 the default User-Agent is Chrome's, whatever the
+  fingerprint, which QUIC does not use; upstream's follows the fingerprint
+  since 9ace5d9c (`TestServiceClientIsChromeOverH3`). Covered by
   `TestServiceClientParrotsChromeOverH3ExceptForDrive`
   (`transport/internet/xdrive/client_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,

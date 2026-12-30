@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/http2"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -47,7 +48,7 @@ func TestServiceClientPingsAsUpstreamDoes(t *testing.T) {
 			}
 			settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{Service: service, Xmux: &splithttp.XmuxConfig{HKeepAlivePeriod: period}}}
 			transport := newServiceClient(context.Background(), new(sync.Map), settings, 5*time.Second, 8).Transport.(*serviceTransport)
-			for name, h2 := range map[string]*http.HTTP2Config{"primary": transport.secure.(*chromiumH2).h2.HTTP2, "parallel": transport.parallel.HTTP2} {
+			for name, h2 := range map[string]*http.HTTP2Config{"primary": transport.secure.(*browserH2).h2.HTTP2, "parallel": transport.parallel.HTTP2} {
 				if got := (pings{h2.SendPingTimeout, h2.PingTimeout}); got != want {
 					t.Errorf("%s, hKeepAlivePeriod %d: the %s transport pings after %v and waits %v, want %v and %v", service, period, name, got.send, got.timeout, want.send, want.timeout)
 				}
@@ -196,7 +197,7 @@ func TestChromiumH2Fallback(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(w, r.Body) }))
 	defer srv.Close()
 	h1Hosts := new(sync.Map)
-	rt := &chromiumH2{h1: srv.Client().Transport.(*http.Transport), h1Hosts: h1Hosts, h2: &http2.Transport{
+	rt := &browserH2{h1: srv.Client().Transport.(*http.Transport), h1Hosts: h1Hosts, h2: &http2.Transport{
 		DialTLSContext: func(context.Context, string, string, *gotls.Config) (net.Conn, error) { return nil, errHTTP1 },
 	}}
 	req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader("hello"))
@@ -218,4 +219,22 @@ func TestChromiumH2Fallback(t *testing.T) {
 func port(ln net.Listener) string {
 	_, p, _ := net.SplitHostPort(ln.Addr().String())
 	return p
+}
+
+// Over HTTP/3 the handshake is Chrome's whatever the fingerprint, and so is
+// the User-Agent.
+func TestServiceClientIsChromeOverH3(t *testing.T) {
+	agents := make(chan string, 1)
+	server := newH3Server(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { agents <- r.UserAgent() }))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := newServiceClient(ctx, new(sync.Map), server.settings(&tls.Config{Fingerprint: "firefox"}), 5*time.Second, 8)
+	resp, err := client.Get("https://www.googleapis.com/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if agent := <-agents; agent != utils.ChromeUA {
+		t.Errorf("User-Agent %q inside Chrome's handshake, want %q", agent, utils.ChromeUA)
+	}
 }

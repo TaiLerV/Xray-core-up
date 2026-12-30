@@ -14,8 +14,6 @@ import (
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/router"
-	routing_session "github.com/xtls/xray-core/app/router/session"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
@@ -33,22 +31,23 @@ type portRouter struct {
 	running []string
 }
 
-func (r *portRouter) PickRouteTag(ctx routing.Context) (string, string, error) {
-	target := ctx.GetTargetDomain()
+func (r *portRouter) PickRouteTag(c context.Context) (string, string, error) {
+	ctx := router.ContextFromSession(c)
+	target := ctx.TargetDomain
 	if ips := ctx.GetTargetIPs(); target == "" && len(ips) == 1 {
 		target = ips[0].String()
 	}
-	r.asked = append(r.asked, fmt.Sprintf("%s:%d %s %s %s %s", target, ctx.GetTargetPort(), ctx.GetNetwork().SystemString(), ctx.GetInboundTag(), ctx.GetUser(), ctx.GetProtocol()))
-	if view, ok := ctx.(*routing_session.Context); ok && view.Running {
+	r.asked = append(r.asked, fmt.Sprintf("%s:%d %s %s %s %s", target, ctx.TargetPort, ctx.Network.SystemString(), ctx.InboundTag, ctx.User, ctx.Protocol))
+	if router.IsRunningSession(c) {
 		r.running = append(r.running, r.asked[len(r.asked)-1])
 	}
-	if tag, ok := r.tags[ctx.GetTargetPort()]; ok {
+	if tag, ok := r.tags[ctx.TargetPort]; ok {
 		return tag, "", nil
 	}
 	return "", "", r.err
 }
 
-func (r *portRouter) PickRoute(routing.Context) (routing.Route, error) {
+func (r *portRouter) PickRoute(*router.Context) (*router.Route, error) {
 	return nil, errors.New("not used")
 }
 
@@ -318,18 +317,19 @@ type targetRouter struct {
 	tags map[string]string
 }
 
-func (r targetRouter) PickRouteTag(ctx routing.Context) (string, string, error) {
-	target := ctx.GetTargetDomain()
+func (r targetRouter) PickRouteTag(c context.Context) (string, string, error) {
+	ctx := router.ContextFromSession(c)
+	target := ctx.TargetDomain
 	if ips := ctx.GetTargetIPs(); target == "" && len(ips) == 1 {
 		target = ips[0].String()
 	}
-	if tag, ok := r.tags[fmt.Sprintf("%s:%d", target, ctx.GetTargetPort())]; ok {
+	if tag, ok := r.tags[fmt.Sprintf("%s:%d", target, ctx.TargetPort)]; ok {
 		return tag, "", nil
 	}
 	return "", "", common.ErrNoClue
 }
 
-func (targetRouter) PickRoute(routing.Context) (routing.Route, error) {
+func (targetRouter) PickRoute(*router.Context) (*router.Route, error) {
 	return nil, errors.New("not used")
 }
 
