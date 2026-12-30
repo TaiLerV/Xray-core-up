@@ -50,11 +50,11 @@ func TestMessagesHaveTheirOwnTransactionIDs(t *testing.T) {
 	dest, stopEcho := startEcho(t)
 	defer stopEcho()
 
-	recorder := &stunRecorder{}
+	recorder, serverAddr := &stunRecorder{}, mustAddr(t, server)
 	dialer := &internet.MaskDialer{DialUDP: func(context.Context, xnet.Destination) (xnet.PacketConn, net.Addr, error) {
 		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 		recorder.PacketConn = pc
-		return recorder, mustAddr(t, server), err
+		return recorder, serverAddr, err
 	}}
 	pc := dialOne(t, newConfig(server), dialer, &dest)
 	defer pc.Close()
@@ -110,7 +110,7 @@ func (s *scriptedSocket) Close() error {
 func testAllocation(sock xnet.PacketConn, server net.Addr) *allocation {
 	return &allocation{
 		cfg: &Config{Timeout: 2000}, sock: sock, server: server, done: make(chan struct{}),
-		txs: map[[stun.TransactionIDSize]byte]chan *stun.Message{}, peers: map[string]*peer{}, byChan: map[uint16]*peer{}, nextChan: channelMin,
+		txs: map[[stun.TransactionIDSize]byte]chan *stun.Message{}, peers: map[string]*peer{}, numbers: map[string]*binding{}, bindings: map[uint16]*binding{}, nextChan: channelMin,
 	}
 }
 
@@ -202,11 +202,13 @@ func TestAcquireAfterASharedAllocationIsGone(t *testing.T) {
 		dialer := &internet.MaskDialer{DialUDP: func(context.Context, xnet.Destination) (xnet.PacketConn, net.Addr, error) {
 			return nil, nil, errDial
 		}}
-		building := make(chan struct{})
-		e := &entry{cfg: newConfig("192.0.2.1"), building: building}
+		cfg := newConfig("192.0.2.1")
+		b := &build{done: make(chan struct{})}
+		e := entryOf(cfg, false)
+		e.building = b
 		result := make(chan error, 1)
 		go func() {
-			a, err := e.acquire(context.Background(), dialer)
+			a, err := acquire(context.Background(), cfg, false, dialer)
 			if a == nil && err == nil {
 				err = errors.New("no allocation and no error")
 			}
@@ -217,7 +219,7 @@ func TestAcquireAfterASharedAllocationIsGone(t *testing.T) {
 		e.mu.Lock()
 		e.building = nil
 		e.mu.Unlock()
-		close(building)
+		close(b.done)
 		require.ErrorContains(t, <-result, errDial.Error())
 	})
 }
@@ -277,8 +279,7 @@ func TestCloseEndsAWaitingWrite(t *testing.T) {
 
 // The server keeps a channel bound to its peer for a while after the client
 // drops the peer, so its number goes to no other peer before that is over. A
-// peer with a bind in flight is not dropped: the bind would register the
-// channel on it.
+// peer with a bind in flight is not dropped.
 func TestEvictedChannelIsNotReusedWhileBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := testAllocation(newScriptedSocket(), nil)
@@ -288,28 +289,27 @@ func TestEvictedChannelIsNotReusedWhileBound(t *testing.T) {
 		p.binding = true
 		a.evict(p)
 		require.Len(t, a.snapshot(), 1, "a peer with a bind in flight")
-		p.binding = false
 
-		ch, ok := a.takeChannel(p.key)
-		require.True(t, ok)
-		p.ch, p.chUntil = ch, time.Now().Add(chanLifetime)
-		a.byChan[ch] = p
-		a.evict(p)
-		require.Empty(t, a.snapshot())
 		take := func(key string) uint16 {
-			ch, ok := a.takeChannel(key)
-			require.True(t, ok)
+			ch, _ := a.takeChannel(key)
 			return ch
 		}
-		require.NotEqual(t, ch, take("other"), "the server has it bound")
-		require.Equal(t, ch, take(p.key), "the peer is back: the server refuses it any other")
-
-		p = a.peerFor(addr)
-		p.ch, p.chUntil = ch, time.Now().Add(chanLifetime)
+		a.nextChan = channelMax // the last one
+		ch := take(p.key)
+		require.EqualValues(t, channelMax, ch)
+		a.bindingEnded(p, ch, nil)
+		time.Sleep(16 * time.Minute)
+		require.Zero(t, take("other"), "the peer is still here")
+		a.bindingEnded(p, ch, nil)
 		a.evict(p)
-		time.Sleep(chanLifetime + chanReuse - time.Second)
-		require.NotEqual(t, ch, take("other"), "the server may have it bound")
+		require.Empty(t, a.snapshot())
+		require.Zero(t, take("other"), "the server has it bound")
+		require.Equal(t, ch, take(p.key), "the peer is back: the server refuses it any other")
+		time.Sleep(15*time.Minute - time.Second) // RFC 8656, section 12
+		require.Zero(t, take("other"), "the server may have it bound")
 		time.Sleep(time.Second)
 		require.Equal(t, ch, take("other"), "the binding is over")
+		require.Zero(t, take(p.key))
+		require.Len(t, a.numbers, 1)
 	})
 }

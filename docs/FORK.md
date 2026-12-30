@@ -936,7 +936,8 @@ guard it.
   datagram the address of the conn's first peer, so a reply that freedom's
   unconnected UDP gets from a second peer carries its real source
   (`TestConnReportsThePeerADatagramCameFrom`). As upstream, the conns of one
-  TURN mask config share one allocation, and so one relayed address, and
+  TURN mask config share an allocation, and so its relayed address, here one
+  for each address family of their peers, and
   each conn dialed to a peer, or that wrote to it, gets a copy of every
   datagram from it: concurrent sessions to one peer read each other's
   replies, which behind freedom may belong to different users. TURN cannot
@@ -949,11 +950,50 @@ guard it.
   the mask for a passive observer; only the TURN server's packets are read,
   unless the dialer cannot tell its address; a deadline ends the calls that
   wait already, as quic-go's `Transport.Close` relies on; an open whose
-  shared allocation is gone when it wakes builds another, where upstream's
-  panicked; an idle peer that a conn joins as it is evicted stays, and the
-  channel number of an evicted one goes to no other peer while the server
-  may have it bound; and a peer keeps a copy of its address, which freedom
-  passes inside the datagram's pooled buffer.
+  shared allocation is gone when it wakes builds another, once, unless it
+  built that one itself, where upstream's panicked; an idle peer that a conn
+  joins as it is evicted stays, and the channel number of an evicted one goes
+  to no other peer while the server may have it bound; and a peer keeps a copy
+  of its address, which freedom passes inside the datagram's pooled buffer.
+  More of its faults in upstream are fixed here (`shared_test.go` and
+  `build_test.go` there). A conn that opens while the idle allocation is given
+  back gets a new one, not that whose socket is about to close. The allocation
+  is built for all conns that wait: each leaves when its context ends, where
+  upstream's waited on, and one that was canceled failed the build of the
+  others. A build ends when a write to a stuck link does not. A config without
+  an allocation is not kept, nor its credentials. The channel number of a
+  failed bind is used again, by the same peer from its next try 30 seconds
+  later if the server's answer was lost, and by others 15 minutes after the
+  last request that may have bound it; upstream's numbers ran out. Replies on
+  such a channel are read, as are those on the channel of an evicted peer that
+  comes back, and an error of the local socket does not cost a peer its
+  channel. Behind a `dialerProxy` whose link takes no more data a write waits
+  past the deadline of its conn, as it does without the mask, and here past its
+  `Close` too, since others share the link; the allocation ends when no write
+  gets through for 30 to 60 seconds, and the writes with it. A server that
+  does not answer the permission requests for many peers no longer delays the
+  refresh until the allocation expires, and a channel bind that fails to
+  renew is tried again after 30 seconds and not every 2. A datagram for another port of the conn's domain goes to that
+  port.
+  Peers with IPv6 addresses get an allocation of their own with
+  `REQUESTED-ADDRESS-FAMILY`, without which every relay is an IPv4 one and
+  refuses them; a relay of the other family is given back and the next server
+  asked. A conn keeps the family it was opened for, and drops a datagram to a
+  peer of the other. A passive observer of the path to the TURN server sees no
+  new bytes for IPv4 peers. A client that has peers of both families shows a
+  second flow with an Allocate exchange of its own, and the attribute in it,
+  which is in the clear as all of STUN is. How the mask compares with a
+  browser's TURN traffic was not measured.
+  A peer given as a domain behind `sockopt.dialerProxy` is resolved by Xray's
+  own DNS, by `domainStrategy` or for both families without one, and an IPv4
+  address is taken if there is any among the answers. `addressPortStrategy`
+  does not apply to it there. Upstream asked the system's DNS, which told
+  it the name that the proxy was to hide, after it had opened a link through the
+  proxy to the peer itself. A dialer that fails to resolve is an error, no
+  reason to ask the system (`resolve_test.go`). So the name needs a DNS server
+  that is not behind this very outbound, or an entry in `hosts`; otherwise the
+  open fails after 10 seconds, or `timeout` if that is longer, and freedom tries
+  five times. `localhost` among the servers of `dns` still is the system's DNS.
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used
