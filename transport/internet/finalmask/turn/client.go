@@ -92,8 +92,9 @@ type allocation struct {
 	lifetime    atomic.Int64
 	nextRefresh atomic.Int64
 
-	writing atomic.Int32  // writes that wait for the socket
-	written atomic.Uint64 // and those that got through
+	// writes has the writes that wait for the socket in its low half, and in
+	// its high one how often one got through or none was left to wait.
+	writes atomic.Uint64
 
 	closed atomic.Bool
 	done   chan struct{}
@@ -174,17 +175,21 @@ func entryOf(cfg *Config, ipv6 bool) *entry {
 func acquire(ctx context.Context, cfg *Config, ipv6 bool, dialer *internet.MaskDialer) (*allocation, error) {
 	started := false
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if owner := dialer.Owner(); owner != nil && owner.Err() != nil {
-			return nil, owner.Err()
-		}
 		e := entryOf(cfg, ipv6)
 		e.mu.Lock()
 		if e.gone {
 			e.mu.Unlock()
 			continue
+		}
+		// Either may have ended while this waited for the lock.
+		err := ctx.Err()
+		if owner := dialer.Owner(); err == nil && owner != nil {
+			err = owner.Err()
+		}
+		if err != nil {
+			e.dropUnused()
+			e.mu.Unlock()
+			return nil, err
 		}
 		if a := e.alloc; a != nil && !a.closed.Load() {
 			a.retain()
@@ -326,9 +331,11 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 		sock, serverAddr, err := dialer.DialUDP(allocCtx, xnet.UDPDestination(xnet.ParseAddress(host), xnet.Port(port)))
 		if !limit.Stop() && err == nil {
 			err = errTimeout
-			if sock != nil {
-				_ = sock.Close()
-			}
+		} else if err == nil && owner != nil {
+			err = owner.Err()
+		}
+		if err != nil && sock != nil {
+			_ = sock.Close()
 		}
 		if err != nil {
 			cancel()
@@ -378,6 +385,8 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 			continue
 		}
 		go a.refreshLoop(e)
+		go a.everyTick(a.maintain)
+		go a.everyTick(a.renewChannel)
 		return a, nil
 	}
 	if lastErr == nil {
@@ -393,7 +402,7 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 func (a *allocation) watch(ctx context.Context) {
 	ticker := time.NewTicker(stuckInterval)
 	defer ticker.Stop()
-	waited, before := false, uint64(0)
+	var before uint64
 	for {
 		select {
 		case <-ctx.Done():
@@ -402,25 +411,29 @@ func (a *allocation) watch(ctx context.Context) {
 		case <-a.done:
 			return
 		case <-ticker.C:
-			written := a.written.Load()
-			waits := a.writing.Load() > 0
-			if waits && waited && written == before {
+			now := a.writes.Load()
+			if uint32(before) > 0 && uint32(now) > 0 && now>>32 == before>>32 {
 				a.stop()
 				return
 			}
-			waited, before = waits, written
+			before = now
 		}
 	}
 }
 
 func (a *allocation) write(p []byte) error {
-	a.writing.Add(1)
+	a.writes.Add(1)
 	_, err := a.sock.WriteTo(p, a.server)
-	a.writing.Add(-1) // first, and watch reads it last: between the two none waits
-	if err == nil {
-		a.written.Add(1)
+	for {
+		old := a.writes.Load()
+		now := old - 1
+		if err == nil || uint32(now) == 0 {
+			now += 1 << 32
+		}
+		if a.writes.CompareAndSwap(old, now) {
+			return err
+		}
 	}
-	return err
 }
 
 func (a *allocation) timeout() time.Duration {
@@ -641,9 +654,6 @@ func (a *allocation) refreshPerms(peers []*peer) {
 		return
 	}
 	for _, p := range peers {
-		if time.Now().UnixNano() >= a.nextRefresh.Load() {
-			return // the allocation comes first, the rest have their turn after it
-		}
 		if a.permission(p.addr) == nil {
 			p.mu.Lock()
 			p.permUntil = time.Now().Add(permLifetime)
@@ -717,7 +727,7 @@ func (a *allocation) takeChannel(key string) (uint16, bool) {
 		a.nextChan++
 	} else {
 		for ch, old := range a.bindings {
-			if !now.Before(old.until) && a.peers[old.key] == nil {
+			if !now.Before(old.until) && !a.uses(old) {
 				b.ch = ch
 				delete(a.numbers, old.key)
 				break
@@ -729,6 +739,18 @@ func (a *allocation) takeChannel(key string) (uint16, bool) {
 	}
 	a.numbers[key], a.bindings[b.ch] = b, b
 	return b.ch, true
+}
+
+// uses reports whether the peer of b is here and has its channel or asks for
+// it. peerMu is held, and with it no one else holds the locks of two peers.
+func (a *allocation) uses(b *binding) bool {
+	p := a.peers[b.key]
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.ch == b.ch || p.binding
 }
 
 // bindingEnded notes what a ChannelBind for p has come to.
@@ -845,22 +867,27 @@ func (a *allocation) writeChannel(ch uint16, payload []byte) error {
 	return a.write(encodeChannel(ch, payload))
 }
 
+// wantsChannel reports whether it is time to ask for a channel. mu is held.
+func (p *peer) wantsChannel() bool {
+	return !p.binding && p.ch == 0 && !time.Now().Before(p.bindNext)
+}
+
 func (a *allocation) bindAsync(p *peer) {
 	if a.cfg.GetDisableChannelBind() {
 		return
 	}
 	p.mu.Lock()
-	early := p.binding || p.ch != 0 || time.Now().Before(p.bindNext)
+	wants := p.wantsChannel()
 	p.mu.Unlock()
-	if early {
+	if !wants {
 		return
 	}
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if a.peers[p.key] != p || p.binding || p.ch != 0 {
-		return // evicted while its conn wrote, or bound by another
+	if a.peers[p.key] != p || !p.wantsChannel() {
+		return // evicted while its conn wrote, or another has asked
 	}
 	ch, ok := a.takeChannel(p.key)
 	if !ok {
@@ -1033,27 +1060,35 @@ func (a *allocation) refreshLoop(e *entry) {
 			a.stop()
 			return
 		}
-		a.maintain(now)
 	}
 }
 
+// everyTick calls task, which waits for the server's answers, until the
+// allocation ends. Each task has a loop of its own: one that gets no answers
+// can take longer than the lifetimes leave for the others.
+func (a *allocation) everyTick(task func(now time.Time)) {
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.done:
+			return
+		case <-ticker.C:
+			task(time.Now())
+		}
+	}
+}
+
+// maintain evicts idle peers and renews the permissions of the others.
 func (a *allocation) maintain(now time.Time) {
-	var (
-		permPeers []*peer
-		chanPeer  *peer
-		evict     []*peer
-	)
+	var permPeers, evict []*peer
 	idle := a.cfg.idleTime()
 	for _, p := range a.snapshot() {
 		p.mu.Lock()
 		active := len(p.conns) > 0
 		lastUsed := p.lastUsed
 		needPerm := active && (p.permUntil.IsZero() || now.Add(permRenew).After(p.permUntil)) && p.pending == nil
-		rebind := active && p.ch != 0 && now.Add(chanRenew).After(p.chUntil) && !now.Before(p.bindNext) && chanPeer == nil
 		idleOut := !active && now.Sub(lastUsed) > idle
-		if rebind {
-			chanPeer = p
-		}
 		p.mu.Unlock()
 		if needPerm {
 			permPeers = append(permPeers, p)
@@ -1071,12 +1106,19 @@ func (a *allocation) maintain(now time.Time) {
 	if len(permPeers) > 0 {
 		a.refreshPerms(permPeers)
 	}
-	if chanPeer != nil {
-		p := chanPeer
+}
+
+// renewChannel renews one channel that is about to end.
+func (a *allocation) renewChannel(now time.Time) {
+	for _, p := range a.snapshot() {
 		p.mu.Lock()
 		ch := p.ch
+		renew := len(p.conns) > 0 && ch != 0 && now.Add(chanRenew).After(p.chUntil) && !now.Before(p.bindNext)
 		p.mu.Unlock()
-		a.bindingEnded(p, ch, a.bindChannel(p, ch))
+		if renew {
+			a.bindingEnded(p, ch, a.bindChannel(p, ch))
+			return
+		}
 	}
 }
 
