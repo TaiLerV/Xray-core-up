@@ -105,24 +105,32 @@ func (p *http2ClientPeer) readFrame() http2.Frame {
 // writeHeaders may run beside the test, so it does not end it.
 func (p *http2ClientPeer) writeHeaders(streamID uint32, endStream bool, fields ...string) {
 	p.t.Helper()
+	assert.NoError(p.t, p.tryWriteHeaders(streamID, endStream, fields...))
+}
+
+// tryWriteHeaders is for a server that may have closed the connection.
+func (p *http2ClientPeer) tryWriteHeaders(streamID uint32, endStream bool, fields ...string) error {
 	p.hbuf.Reset()
 	for i := 0; i < len(fields); i += 2 {
-		assert.NoError(p.t, p.henc.WriteField(hpack.HeaderField{Name: fields[i], Value: fields[i+1]}))
+		if err := p.henc.WriteField(hpack.HeaderField{Name: fields[i], Value: fields[i+1]}); err != nil {
+			return err
+		}
 	}
 	block := p.hbuf.Bytes()
 	chunk := block[:min(len(block), http2DefaultFrameSize)]
 	block = block[len(chunk):]
-	assert.NoError(p.t, p.fr.WriteHeaders(http2.HeadersFrameParam{
+	err := p.fr.WriteHeaders(http2.HeadersFrameParam{
 		StreamID:      streamID,
 		BlockFragment: chunk,
 		EndHeaders:    len(block) == 0,
 		EndStream:     endStream,
-	}))
-	for len(block) > 0 {
+	})
+	for err == nil && len(block) > 0 {
 		chunk = block[:min(len(block), http2DefaultFrameSize)]
 		block = block[len(chunk):]
-		assert.NoError(p.t, p.fr.WriteContinuation(streamID, len(block) == 0, chunk))
+		err = p.fr.WriteContinuation(streamID, len(block) == 0, chunk)
 	}
+	return err
 }
 
 func (p *http2ClientPeer) writeConnect(streamID uint32) {
@@ -711,7 +719,9 @@ func TestHTTP2ServerCreditWaitsForTheWriter(t *testing.T) {
 	var err error
 	sent := 0
 	for id := uint32(1); err == nil && sent <= 2*http2ConnectionWindow; id += 2 {
-		p.writeHeaders(id, false, postFields...)
+		if err = p.tryWriteHeaders(id, false, postFields...); err != nil {
+			break
+		}
 		for range 2 * http2WindowUpdateSize / http2DefaultFrameSize {
 			if err = p.fr.WriteData(id, false, make([]byte, http2DefaultFrameSize)); err != nil {
 				break
@@ -722,8 +732,12 @@ func TestHTTP2ServerCreditWaitsForTheWriter(t *testing.T) {
 			err = p.fr.WriteRSTStream(id, http2.ErrCodeCancel)
 		}
 	}
-	require.Error(t, err, "the server took %d bytes on a window of %d", sent, http2ConnectionWindow)
-	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	// The sockets may hold all of it before the server has read past the window.
+	client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for err == nil {
+		_, err = p.fr.ReadFrame()
+	}
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the server took %d bytes on a window of %d", sent, http2ConnectionWindow)
 }
 
 func TestHTTP2ServerStatusWithoutABody(t *testing.T) {
