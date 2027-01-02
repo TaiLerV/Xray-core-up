@@ -1860,6 +1860,10 @@ guard it.
   a queued access log line, a dispatch under way or a context that a routing
   script kept, could show a later client's address
   (`TestConnectionAddressesOutliveTheConnection`, `app/proxyman/inbound`).
+- The `userLevel` of a routing rule is a number up to 65535, as upstream means it
+  (567dbc26), while an account can have a 32-bit level. Upstream compares its
+  low 16 bits, so level 65537 takes the rule of level 1; here it matches no
+  level of a rule (`TestUserLevelDoesNotWrap`, `app/router/condition_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's picker, not
   `PickRoute`. It takes the connection's context and fills a `router.Context`
   it reuses, with the target's lookup in it, so a decision by rules allocates
@@ -2535,13 +2539,22 @@ guard it.
   (Mihomo 1.19.35, medians of three). Uploads are faster than before.
   A connection without a call is closed after 330 seconds by a timer of the
   fork and not by `IdleTimeout` of net/http (Go 1.27.5), which starts anew when
-  a connection ends with a call open and then holds some 7 KB of it for the
-  300 seconds upstream sets. nginx's `grpc_pass` without `keepalive` opens a
-  connection for each call, and a server behind it held 100 MB where gRPC-Go
-  held 6. The connection ends without a GOAWAY, which net/http would send;
-  Xray's client closes its own after 300 seconds, so before that. Covered by
-  `TestServerKeepsNothingOfAClosedConnection` and
-  `TestServerClosesAnIdleConnection`.
+  a connection ends with a call open and then holds it in memory, some 7 KB or
+  18 KB with TLS, for the 300 seconds upstream sets. nginx's `grpc_pass`
+  without `keepalive` opens a connection for each call, and a server behind it
+  held 100 MB where gRPC-Go held 6. The connection ends without the GOAWAY
+  that net/http sends a second before. Anyone who completes TLS and stays idle
+  can see that, without knowing the path, and can tell the server from one of
+  upstream's by it; gRPC-Go did not close such a connection at all. Behind
+  REALITY only a client with the key reaches this server. On the path it is one
+  short record less. The 404 above tells more. Xray's client closes an idle
+  connection after 300 seconds, before the server; Mihomo and sing-box do not,
+  and a call they send within a round trip of the close is lost, as with
+  upstream at 300 seconds. Covered by
+  `TestServerKeepsNothingOfAClosedConnection`,
+  `TestIdleConnsForgetAClosedConnection` and `TestServerClosesAnIdleConnection`.
+- A gRPC dial ends with its caller; upstream's 632c549b lets it go on for up to
+  ten seconds (`TestDialEndsWithItsCaller`, `transport/internet/grpc/dial_test.go`).
 - The WebSocket server of upstream's `common/websocket` gives a client four
   seconds to take the answer to its handshake, as gorilla's did; upstream
   waits without a limit (`TestUpgradeGivesUpOnAClientThatTakesNoAnswer`,
