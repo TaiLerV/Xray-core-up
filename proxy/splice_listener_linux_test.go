@@ -804,7 +804,7 @@ func TestVisionReadsWhatThePROXYHeaderReaderHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rawInput *bytes.Buffer
-	reader := proxy.NewVisionReader(buf.NewReader(bytes.NewReader(command)), proxy.NewTrafficState(user), true, t.Context(), conn, bytes.NewReader(nil), &rawInput, nil)
+	reader := proxy.NewVisionReader(buf.NewReader(bytes.NewReader(command)), proxy.NewTrafficState(user), true, t.Context(), conn, bytes.NewReader(nil), &rawInput)
 	got := ""
 	for got != "held" {
 		mb, err := reader.ReadMultiBuffer()

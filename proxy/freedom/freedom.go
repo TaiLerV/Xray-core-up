@@ -335,15 +335,16 @@ func (h *Handler) BlocksAll() bool {
 	return rule.action == RuleAction_Block && rule.network == allNetworks && len(rule.port) == 0 && rule.ip == nil
 }
 
+func (h *Handler) Name() string {
+	return "freedom"
+}
+
 // Process implements proxy.Outbound.
 func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
+	ob := session.OutboundFromContext(ctx)
 	if !ob.Target.IsValid() {
 		return errors.New("target not specified.")
 	}
-	ob.Name = "freedom"
-	ob.CanSpliceCopy = 1
 
 	if h.BlocksAll() {
 		return h.blackhole(ctx, link.Reader, link.Writer, h.firewall[0], &ob.Target)
@@ -504,13 +505,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	responseDone := func() error {
 		defer timer.SetTimeout(plcy.Timeouts.UplinkOnly)
 		if destination.Network == net.Network_TCP && useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
-			var writeConn net.Conn
-			var inTimer *signal.ActivityTimer
-			if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
-				writeConn = inbound.Conn
-				inTimer = inbound.Timer
-			}
-			return proxy.CopyRawConnIfExist(ctx, conn, writeConn, link.Writer, timer, inTimer)
+			return proxy.CopyRawConnIfExist(ctx, conn, output, timer)
 		}
 		var reader buf.Reader
 		if destination.Network == net.Network_TCP {

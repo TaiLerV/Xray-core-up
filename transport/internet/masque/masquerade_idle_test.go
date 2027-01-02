@@ -27,7 +27,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
 	"github.com/xtls/xray-core/transport/internet/finalmask/proxyprotocol"
-	"github.com/xtls/xray-core/transport/internet/finalmask/sudoku"
+	"github.com/xtls/xray-core/transport/internet/finalmask/tsudoku"
 	"github.com/xtls/xray-core/transport/internet/stall"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/http2"
@@ -594,8 +594,8 @@ func TestVisitorConnLetsUsersWait(t *testing.T) {
 func TestVisitorConnRepeatsNothingOverMasks(t *testing.T) {
 	const record = "\x16\x03\x03\x00\x06abcdef"
 	masks := map[string]func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn){
-		"sudoku": func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn) {
-			mask := &sudoku.Config{Password: "test", Ascii: "prefer_ascii"}
+		"tsudoku": func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn) {
+			mask := &tsudoku.Config{Key: []byte("test")}
 			maskedServer, err := mask.WrapConnServer(t.Context(), server)
 			require.NoError(t, err)
 			maskedClient, err := mask.WrapConnClient(t.Context(), client, nil, nil)
@@ -609,8 +609,8 @@ func TestVisitorConnRepeatsNothingOverMasks(t *testing.T) {
 			return masked, client
 		},
 	}
-	masks["PROXY header inside sudoku"] = func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn) {
-		mask := &sudoku.Config{Password: "test", Ascii: "prefer_ascii"}
+	masks["PROXY header inside tsudoku"] = func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn) {
+		mask := &tsudoku.Config{Key: []byte("test")}
 		listener, err := internet.NewFinalMask([]internet.TCPMask{&proxyprotocol.Config{}, mask}, nil, nil).WrapTCPListener(t.Context(), &oneConnListener{conn: &notifyConn{Conn: server, closed: make(chan struct{})}})
 		require.NoError(t, err)
 		masked, err := listener.Accept()

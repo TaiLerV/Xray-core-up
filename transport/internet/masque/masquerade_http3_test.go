@@ -52,7 +52,6 @@ func visitHTTP3With(t *testing.T, masquerade http.Handler, window uint64, params
 		server, visitor := &stdnet.UDPAddr{IP: stdnet.IPv4(1, 0, 0, 1), Port: 443}, &stdnet.UDPAddr{IP: stdnet.IPv4(1, 0, 0, 2), Port: 1}
 		l := &Listener{masquerade: masquerade, conns: make(map[net.Conn]struct{}), pktConn: network.NewEndpoint(server, link)}
 		visitorConn := network.NewEndpoint(visitor, link)
-		require.NoError(t, network.Start())
 		defer network.Close()
 		l.path, err = newPathMatcher(DefaultPath)
 		require.NoError(t, err)

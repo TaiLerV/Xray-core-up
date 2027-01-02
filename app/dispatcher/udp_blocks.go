@@ -164,7 +164,7 @@ func (r *udpBlockReader) pass(target udpTarget) bool {
 // blocked reports whether the rules send a session to destination to an
 // outbound that drops everything, or to none that exists.
 func (r *udpBlockReader) blocked(destination net.Destination) bool {
-	route := session.ContextWithOutbounds(r.route, []*session.Outbound{{OriginalTarget: destination, Target: destination}})
+	route := session.ContextWithOutbound(r.route, &session.Outbound{OriginalTarget: destination, Target: destination})
 	tag, rule, err := r.d.pickRouteTag(route)
 	if r.ctx.Err() != nil {
 		return true // the session is over, and a lookup that it ended told the rules nothing

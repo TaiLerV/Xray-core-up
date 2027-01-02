@@ -47,7 +47,7 @@ end`
 			if tag, _, err := router.PickRouteTag(ctx); err != nil || tag != want {
 				t.Errorf("%s: the kept context has the target %q, %v, want %q", moment, tag, err, want)
 			}
-			session.OutboundsFromContext(ctx)[0].Target.Address = dialed
+			session.OutboundFromContext(ctx).Target.Address = dialed
 		}
 	}
 }
@@ -72,7 +72,7 @@ end`, nil, nil)
 	if route, err := router.PickRoute(view); err != nil || route.OutboundTag != "first" || len(resolver.domains) != 0 {
 		t.Fatalf("the first decision is %+v, %v after lookups of %v, want none", route, err, resolver.domains)
 	}
-	session.OutboundsFromContext(ctx)[0].Target.Address = net.IPAddress([]byte{203, 0, 113, 1})
+	session.OutboundFromContext(ctx).Target.Address = net.IPAddress([]byte{203, 0, 113, 1})
 	route, err := router.PickRoute(view)
 	if err != nil || route.OutboundTag != "192.0.2.2" || len(resolver.domains) != 1 || resolver.domains[0] != "x.example" {
 		t.Errorf("the kept context has the target %+v, %v after lookups of %v, want 192.0.2.2 of x.example", route, err, resolver.domains)

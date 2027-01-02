@@ -30,12 +30,11 @@ func TestRawCopyLeavesTheHandshakeToTheMask(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx := session.ContextWithInbound(t.Context(), &session.Inbound{CanSpliceCopy: splice})
-		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+		ctx := session.ContextWithInbound(t.Context(), &session.Inbound{CanSpliceCopy: splice, Conn: writerConn})
 		timer := signal.CancelAfterInactivity(ctx, func() {}, time.Minute)
 		copied := make(chan error, 1)
 		go func() {
-			err := CopyRawConnIfExist(ctx, masked, writerConn, buf.NewWriter(writerConn), timer, nil)
+			err := CopyRawConnIfExist(ctx, masked, buf.NewWriter(writerConn), timer)
 			copied <- errors.Join(err, writerConn.Close())
 		}()
 

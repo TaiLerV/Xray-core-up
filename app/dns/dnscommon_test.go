@@ -197,14 +197,14 @@ func TestFqdn(t *testing.T) {
 // Queries to several servers run at once, and the dispatcher writes to the
 // content of each.
 func TestQueriesHaveTheirOwnContent(t *testing.T) {
-	content := &session.Content{Protocol: "tls", SkipSniffingAttributes: true, Attributes: map[string]string{"a": "b"}}
+	content := &session.Content{Protocol: "tls", SkipDNSResolve: true, Attributes: map[string]string{"a": "b"}}
 	query := session.ContentFromContext(toDnsContext(session.ContextWithContent(t.Context(), content), "udp:192.0.2.1:53"))
 	if !reflect.DeepEqual(query, content) {
 		t.Fatalf("the query has %+v, want %+v", query, content)
 	}
-	query.SkipSniffingAttributes = false
+	query.SkipDNSResolve = false
 	query.SetAttribute("a", "c")
-	if !content.SkipSniffingAttributes || content.Attribute("a") != "b" {
+	if !content.SkipDNSResolve || content.Attribute("a") != "b" {
 		t.Fatalf("the query changed the content of its session: %+v", content)
 	}
 	if got := session.ContentFromContext(toDnsContext(t.Context(), "udp:192.0.2.1:53")); got != nil {

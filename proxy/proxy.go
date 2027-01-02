@@ -64,8 +64,11 @@ type Inbound interface {
 	Process(context.Context, net.Network, stat.Connection, routing.Dispatcher) error
 }
 
-// An Outbound process outbound connections.
+// An Outbound processes outbound connections.
 type Outbound interface {
+	// Name returns the outbound protocol name.
+	Name() string
+
 	// Process processes the given connection.
 	Process(context.Context, *buf.Link) error
 }
@@ -171,13 +174,12 @@ type VisionReader struct {
 	conn         net.Conn
 	input        *bytes.Reader
 	rawInput     **bytes.Buffer
-	ob           *session.Outbound
 
 	// internal
 	directReadCounter stats.Counter
 }
 
-func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, input *bytes.Reader, rawInput **bytes.Buffer, ob *session.Outbound) *VisionReader {
+func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, input *bytes.Reader, rawInput **bytes.Buffer) *VisionReader {
 	return &VisionReader{
 		Reader:       reader,
 		trafficState: trafficState,
@@ -186,7 +188,6 @@ func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink boo
 		conn:         conn,
 		input:        input,
 		rawInput:     rawInput,
-		ob:           ob,
 	}
 }
 
@@ -266,14 +267,6 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		}
 		w.rawInput = nil
 
-		if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
-			// if w.isUplink && inbound.CanSpliceCopy == 2 { // TODO: enable uplink splice
-			// 	inbound.CanSpliceCopy = 1
-			// }
-			if !w.isUplink && w.ob != nil && w.ob.CanSpliceCopy == 2 { // ob need to be passed in due to context can have more than one ob
-				w.ob.CanSpliceCopy = 1
-			}
-		}
 		SuppressOuterCloseNotify(w.conn)
 		// The reader of a PROXY header stays: it may hold what came in one
 		// packet with the header.
@@ -292,7 +285,6 @@ type VisionWriter struct {
 	ctx          context.Context
 	isUplink     bool
 	conn         net.Conn
-	ob           *session.Outbound
 
 	// internal
 	writeOnceUserUUID  []byte
@@ -304,7 +296,7 @@ type VisionWriter struct {
 	testseed []uint32
 }
 
-func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, ob *session.Outbound, testseed []uint32) *VisionWriter {
+func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, testseed []uint32) *VisionWriter {
 	w := make([]byte, len(trafficState.UserUUID))
 	copy(w, trafficState.UserUUID)
 	if len(testseed) < 4 {
@@ -317,7 +309,6 @@ func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink boo
 		writeOnceUserUUID: w,
 		isUplink:          isUplink,
 		conn:              conn,
-		ob:                ob,
 		testseed:          testseed,
 	}
 }
@@ -340,9 +331,6 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			if !w.isUplink && inbound.CanSpliceCopy == 2 {
 				spliceReadyInbound = inbound
 			}
-			// if w.isUplink && w.ob != nil && w.ob.CanSpliceCopy == 2 { // TODO: enable uplink splice
-			// 	w.ob.CanSpliceCopy = 1
-			// }
 		}
 		SuppressOuterCloseNotify(w.conn)
 		rawConn, _, writerCounter := UnwrapRawConn(w.conn)
@@ -794,13 +782,10 @@ func (r *maskedStartReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	return r.Reader.ReadMultiBuffer()
 }
 
-// CopyRawConnIfExist use the most efficient copy method.
-// - If caller don't want to turn on splice, do not pass in both reader conn and writer conn
-// - writer are from *buf.Link
-func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net.Conn, writer buf.Writer, timer *signal.ActivityTimer, inTimer *signal.ActivityTimer) error {
+// CopyRawConnIfExist switches to splice once the inbound can accept raw bytes.
+func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writer buf.Writer, timer *signal.ActivityTimer) error {
 	masked, readCounter, _ := unwrapRawConn(readerConn, func(conn net.Conn) net.Conn { return conn })
 	readerConn = unwrapMasksAndProxyHeaders(masked)
-	writerConn, _, writeCounter := UnwrapRawConn(writerConn)
 	reader := buf.NewReader(readerConn)
 	if masked != readerConn {
 		reader = &maskedStartReader{Reader: reader, masked: buf.NewReader(masked)}
@@ -808,8 +793,14 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
-	tc, ok := writerConn.(*net.TCPConn)
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.Conn == nil || inbound.CanSpliceCopy == 3 {
+		return readV(ctx, reader, writer, timer, readCounter)
+	}
+	// A Vision connection may still wrap another transport or a dialerProxy pipe.
 	source, isTCP := readerConn.(*net.TCPConn)
+	writerConn, _, writeCounter := UnwrapRawConn(inbound.Conn)
+	tc, ok := writerConn.(*net.TCPConn)
 	if !ok || !isTCP {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
@@ -820,33 +811,13 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 	if socket, vision := directSocket(writer); socket != tc && !vision {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
-	inbound := session.InboundFromContext(ctx)
-	if inbound == nil || inbound.CanSpliceCopy == 3 {
-		return readV(ctx, reader, writer, timer, readCounter)
-	}
-	outbounds := session.OutboundsFromContext(ctx)
-	if len(outbounds) == 0 {
-		return readV(ctx, reader, writer, timer, readCounter)
-	}
-	for _, ob := range outbounds {
-		if ob.CanSpliceCopy == 3 {
-			return readV(ctx, reader, writer, timer, readCounter)
-		}
-	}
 
 	// A splice passes by what may still refuse the connection in its Write: a
 	// PROXY header that is not valid, a mask whose handshake failed or is not
 	// over. One plain write that succeeded has the consent of all of them.
 	written := false
 	for {
-		inbound := session.InboundFromContext(ctx)
-		outbounds := session.OutboundsFromContext(ctx)
 		splice := written && inbound.CanSpliceCopy == 1
-		for _, ob := range outbounds {
-			if ob.CanSpliceCopy != 1 {
-				splice = false
-			}
-		}
 		if splice {
 			socket, _ := directSocket(writer)
 			splice = socket == tc
@@ -855,7 +826,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			errors.LogDebug(ctx, "CopyRawConn splice")
 			active := func() {
 				timer.Update()
-				if inTimer != nil {
+				if inTimer := inbound.Timer; inTimer != nil {
 					inTimer.Update()
 				}
 			}

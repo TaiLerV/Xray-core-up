@@ -26,7 +26,7 @@ func TestWebhookTellsOfASessionOnce(t *testing.T) {
 	}}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	view := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.1"), 53)}})
+	view := session.ContextWithOutbound(context.Background(), &session.Outbound{Target: net.UDPDestination(net.ParseAddress("192.0.2.1"), 53)})
 	// The second asks where one more destination of a session is to go.
 	for _, ctx := range []context.Context{view, ContextWithRunningSession(view)} {
 		if _, err := router.PickRoute(ContextFromSession(ctx)); err != nil {

@@ -213,7 +213,7 @@ func (w *http3Answer) finish() {
 		return // as nginx
 	}
 	if streamer, ok := w.ResponseWriter.(http3.HTTPStreamer); ok && !w.started {
-		if stream, err := streamer.HTTPStream(); err == nil {
+		if stream := streamer.HTTPStream(); stream != nil {
 			stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError)) // as nginx
 			stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError))
 			return

@@ -76,22 +76,24 @@ func TestSpliceCopyCountsTrafficBeforeTheEnd(t *testing.T) {
 	source, readerConn := spliceTestTCPPair(t)
 	writerConn, sink := spliceTestTCPPair(t)
 
-	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{CanSpliceCopy: 1})
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
-	timer := signal.CancelAfterInactivity(ctx, func() {}, time.Minute)
-	defer timer.SetTimeout(0)
-
 	var counters [3]spliceProgressCounter // outbound, inbound, user
 	for i := range counters {
 		counters[i].moved = make(chan struct{}, 1)
 	}
+	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{
+		CanSpliceCopy: 1,
+		Conn:          &stat.CounterConnection{Connection: writerConn, WriteCounter: &counters[1]},
+	})
+	timer := signal.CancelAfterInactivity(ctx, func() {}, time.Minute)
+	defer timer.SetTimeout(0)
+
 	copied := make(chan error, 1)
 	go func() {
 		inboundConn := &stat.CounterConnection{Connection: writerConn, WriteCounter: &counters[1]}
 		copied <- CopyRawConnIfExist(ctx,
-			&stat.CounterConnection{Connection: readerConn, ReadCounter: &counters[0]}, inboundConn,
+			&stat.CounterConnection{Connection: readerConn, ReadCounter: &counters[0]},
 			&buf.SizeStatWriter{Counter: &counters[2], Writer: buf.NewWriter(inboundConn)},
-			timer, nil)
+			timer)
 	}()
 
 	// One byte more than a chunk: the copy cannot end before the source closes.
@@ -287,14 +289,13 @@ func BenchmarkCopyRawConn(b *testing.B) {
 			for _, conn := range []net.Conn{source, readerConn, writerConn, sink} {
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
 			}
-			ctx := session.ContextWithInbound(b.Context(), &session.Inbound{CanSpliceCopy: mode.splice})
-			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+			ctx := session.ContextWithInbound(b.Context(), &session.Inbound{CanSpliceCopy: mode.splice, Conn: writerConn})
 			timer := signal.CancelAfterInactivity(ctx, func() {}, 5*time.Minute)
 			defer timer.SetTimeout(0)
 			var running sync.WaitGroup
 			var closing atomic.Bool
 			running.Go(func() {
-				err := CopyRawConnIfExist(ctx, readerConn, writerConn, buf.NewWriter(writerConn), timer, nil)
+				err := CopyRawConnIfExist(ctx, readerConn, buf.NewWriter(writerConn), timer)
 				if !closing.Load() {
 					b.Errorf("the copy ended early: %v", err)
 					_ = sink.Close() // the benchmark waits in a read of it

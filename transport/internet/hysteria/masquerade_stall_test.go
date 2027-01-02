@@ -44,9 +44,6 @@ func visitMasquerade(t *testing.T, site http.Handler, window uint64, do func(t *
 		serverAddr := &net.UDPAddr{IP: net.IPv4(1, 0, 0, 1), Port: 443}
 		serverConn := network.NewEndpoint(serverAddr, link)
 		clientConn := network.NewEndpoint(&net.UDPAddr{IP: net.IPv4(1, 0, 0, 2), Port: 1}, link)
-		if err := network.Start(); err != nil {
-			t.Fatal(err)
-		}
 		defer network.Close()
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -57,7 +54,7 @@ func visitMasquerade(t *testing.T, site http.Handler, window uint64, do func(t *
 			t.Fatal(err)
 		}
 		l := &Listener{
-			ctx: ctx, config: &Config{Auth: "password"}, masqHandler: site, quicParams: &internet.QuicParams{},
+			ctx: ctx, closing: ctx, tellAll: cancel, config: &Config{Auth: "password"}, masqHandler: site, quicParams: &internet.QuicParams{},
 			addConn: func(_ context.Context, conn stat.Connection) {
 				go func() {
 					defer conn.Close()

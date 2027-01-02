@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	gotls "crypto/tls"
-	"errors"
 	"io"
 	"net/http"
 	"runtime/debug"
@@ -233,10 +232,7 @@ func (w *http3Answer) takeOver() {
 	if !ok || !w.streams.some.Load() {
 		return
 	}
-	taken, err := streamer.HTTPStream()
-	if err != nil {
-		return
-	}
+	taken := streamer.HTTPStream()
 	stream, ok := w.streams.streams.Load(taken.Context())
 	if !ok { // the visitor wants no answer any more
 		taken.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
@@ -394,12 +390,13 @@ func (w *http3Answer) SetWriteDeadline(t time.Time) error {
 	return http.NewResponseController(w.http3).SetWriteDeadline(t)
 }
 
-// HTTPStream gives the stream of a request without an answer away.
-func (w *http3Answer) HTTPStream() (*http3.Stream, error) {
+// HTTPStream gives the stream of a request without an answer away. It is nil
+// if the answer has begun.
+func (w *http3Answer) HTTPStream() *http3.Stream {
 	if streamer, ok := w.http3.(http3.HTTPStreamer); ok && w.stream == nil {
 		return streamer.HTTPStream()
 	}
-	return nil, errors.New("the answer has begun")
+	return nil
 }
 
 // ends returns by what the stream has to be ended: http3 keeps one that it has read
@@ -439,7 +436,7 @@ func (w *http3Answer) finish() {
 		if w.Reset(http3.ErrCodeGeneralProtocolError) {
 			return
 		}
-		if stream, err := w.HTTPStream(); err == nil {
+		if stream := w.HTTPStream(); stream != nil {
 			if p := recover(); p != http.ErrAbortHandler {
 				panic(p)
 			}
