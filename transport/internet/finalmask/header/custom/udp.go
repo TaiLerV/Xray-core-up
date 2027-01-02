@@ -215,7 +215,7 @@ func (c *udpCustomServerConn) ReadFrom(p []byte) (n int, addr net.Addr, err erro
 		}
 
 		if !c.header.Match(b[:n], addr) {
-			errors.LogError(context.Background(), "[mask] drop packet from ", addr, " with size ", n, " > header mismatch")
+			errors.LogError(context.Background(), "[mask] drop packet from ", internet.UDPPortsPeer(addr), " with size ", n, " > header mismatch")
 			continue
 		}
 
@@ -237,11 +237,11 @@ func (c *udpCustomServerConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 	}
 	evaluated, err := evaluateUDPItemsWithContext(c.header.server, ctx)
 	if err != nil {
-		errors.LogErrorInner(context.Background(), err, "[mask] drop packet to ", addr, " with size ", len(p))
+		errors.LogErrorInner(context.Background(), err, "[mask] drop packet to ", internet.UDPPortsPeer(addr), " with size ", len(p))
 		return 0, nil
 	}
 	if len(evaluated) != len(c.header.merged) {
-		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > header size mismatch")
+		errors.LogError(context.Background(), "[mask] drop packet to ", internet.UDPPortsPeer(addr), " with size ", len(p), " > header size mismatch")
 		return 0, nil
 	}
 	if len(evaluated)+len(p) > len(b) {
@@ -253,7 +253,7 @@ func (c *udpCustomServerConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 	copy(b[len(evaluated):], p)
 	_, err = c.PacketConn.WriteTo(b[:len(evaluated)+len(p)], addr)
 	if err != nil {
-		errors.LogErrorInner(context.Background(), err, "[mask] drop packet to ", addr, " with size ", len(p))
+		errors.LogErrorInner(context.Background(), err, "[mask] drop packet to ", internet.UDPPortsPeer(addr), " with size ", len(p))
 		return 0, err
 	}
 
