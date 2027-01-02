@@ -289,7 +289,7 @@ func (m *udpSessionManager) udp() (*InterConn, error) {
 	}
 
 	udpConn := &InterConn{
-		local:        m.conn.LocalAddr(),
+		local:        internet.UDPPortsLocal(m.conn.LocalAddr(), m.conn.RemoteAddr()),
 		remote:       internet.UDPPortsPeer(m.conn.RemoteAddr()),
 		physicalPeer: m.physicalPeer,
 
@@ -330,7 +330,7 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
 	created := !ok
 	if !ok {
 		udpConn = &InterConn{
-			local:        m.conn.LocalAddr(),
+			local:        internet.UDPPortsLocal(m.conn.LocalAddr(), m.conn.RemoteAddr()),
 			remote:       internet.UDPPortsPeer(m.conn.RemoteAddr()),
 			physicalPeer: m.physicalPeer,
 
