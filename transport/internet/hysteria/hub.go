@@ -216,6 +216,9 @@ type Listener struct {
 	listener   *quic.Listener
 	acceptDone chan struct{}
 	clients    sync.WaitGroup
+	closing    context.Context // done once Close tells the clients
+	tellAll    context.CancelFunc
+	untold     sync.WaitGroup // connections that Close has to tell
 	closeOnce  sync.Once
 	closeErr   error
 }
@@ -248,14 +251,23 @@ func (l *Listener) handleClient(conn *quic.Conn) {
 		Handler:          handler,
 		StreamDispatcher: handler.StreamDispatcher,
 	}
+	stop := context.AfterFunc(l.closing, func() {
+		defer l.untold.Done()
+		_ = conn.CloseWithError(closeErrCodeOK, "")
+	})
 	_ = h3s.ServeQUICConn(conn)
 	_ = conn.CloseWithError(closeErrCodeOK, "")
+	if stop() {
+		l.untold.Done()
+	}
 }
 
 func (l *Listener) keepAccepting() {
 	defer close(l.acceptDone)
 	for {
-		conn, err := l.listener.Accept(l.ctx)
+		// Close ends this, not l.ctx, which its worker cancels first: the
+		// connections still in the queue are to be told too.
+		conn, err := l.listener.Accept(context.Background())
 		if err != nil {
 			if err != quic.ErrServerClosed && l.ctx.Err() == nil {
 				errors.LogErrorInner(l.ctx, err, "failed to serve hysteria")
@@ -263,6 +275,7 @@ func (l *Listener) keepAccepting() {
 			break
 		}
 		l.clients.Add(1)
+		l.untold.Add(1)
 		go func() {
 			defer l.clients.Done()
 			l.handleClient(conn)
@@ -276,8 +289,13 @@ func (l *Listener) Addr() net.Addr {
 
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
-		l.closeErr = errors.Combine(l.listener.Close(), l.tr.Close(), l.pktConn.Close())
+		err := l.listener.Close()
 		<-l.acceptDone
+		// The transport drops its connections without a word, and their peers
+		// would wait for the idle timeout.
+		l.tellAll()
+		l.untold.Wait()
+		l.closeErr = errors.Combine(err, l.tr.Close(), l.pktConn.Close())
 		l.clients.Wait()
 	})
 	return l.closeErr
@@ -374,6 +392,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		return nil, err
 	}
 
+	closing, tellAll := context.WithCancel(context.Background())
 	l := &Listener{
 		ctx:         ctx,
 		validator:   validator,
@@ -386,6 +405,8 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		tr:         tr,
 		listener:   listener,
 		acceptDone: make(chan struct{}),
+		closing:    closing,
+		tellAll:    tellAll,
 	}
 
 	go l.keepAccepting()
