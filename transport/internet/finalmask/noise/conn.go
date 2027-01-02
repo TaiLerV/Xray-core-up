@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 const asciiLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -135,7 +136,7 @@ func (c *noiseConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 
 func (c *noiseConn) sendNoise(addr net.Addr) {
 	if c.script != nil {
-		packets, err := c.script.packets(addr.String(), nil)
+		packets, err := c.script.packets(internet.UDPPortsPeer(addr).String(), nil)
 		if err != nil {
 			errors.LogWarningInner(context.Background(), err, "the noise script produced no packets")
 			return
